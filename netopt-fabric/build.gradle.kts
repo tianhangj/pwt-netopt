@@ -1,0 +1,70 @@
+plugins {
+    id("net.fabricmc.fabric-loom") version "1.19.7"
+}
+
+val minecraftVersion = property("minecraft_version") as String
+val loaderVersion = property("loader_version") as String
+val fabricApiVersion = property("fabric_api_version") as String
+val zstdJniVersion = property("zstd_jni_version") as String
+val jctoolsVersion = property("jctools_version") as String
+
+base {
+    archivesName.set("pwt-netopt-fabric")
+}
+
+java {
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(25))
+    }
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+    withSourcesJar()
+}
+
+dependencies {
+    minecraft("com.mojang:minecraft:$minecraftVersion")
+    implementation("net.fabricmc:fabric-loader:$loaderVersion")
+    implementation("net.fabricmc.fabric-api:fabric-api:$fabricApiVersion")
+
+    implementation(project(":netopt-core"))
+    include(project(":netopt-core"))
+
+    implementation("com.github.luben:zstd-jni:$zstdJniVersion")
+    include("com.github.luben:zstd-jni:$zstdJniVersion")
+
+    implementation("org.jctools:jctools-core:$jctoolsVersion")
+    include("org.jctools:jctools-core:$jctoolsVersion")
+}
+
+tasks {
+    processResources {
+        val ver = project.version.toString()
+        val mcVer = minecraftVersion
+        val loaderVer = loaderVersion
+        inputs.property("version", ver)
+        inputs.property("minecraft_version", mcVer)
+        inputs.property("loader_version", loaderVer)
+
+        filesMatching("fabric.mod.json") {
+            expand(
+                "version" to ver,
+                "minecraft_version" to mcVer,
+                "loader_version" to loaderVer
+            )
+        }
+    }
+
+    withType<JavaCompile>().configureEach {
+        options.encoding = "UTF-8"
+        options.release.set(25)
+    }
+
+    val copyJarToRootLibs = register<Copy>("copyJarToRootLibs") {
+        from(jar.flatMap { it.archiveFile })
+        into(rootProject.layout.buildDirectory.dir("libs"))
+    }
+
+    jar {
+        finalizedBy(copyJarToRootLibs)
+    }
+}

@@ -1,0 +1,12 @@
+.gradle/
+build/
+**/build/
+*.iml
+.idea/
+.vscode/
+run/
+**/run/
+*.db
+*.db-shm
+*.db-wal
+*.csv

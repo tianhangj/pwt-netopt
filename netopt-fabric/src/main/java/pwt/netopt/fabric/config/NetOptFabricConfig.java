@@ -1,0 +1,173 @@
+package pwt.netopt.fabric.config;
+
+import pwt.netopt.core.codec.NetOptCodecConfig;
+import pwt.netopt.core.codec.ZstdNativeAvailability;
+import pwt.netopt.core.config.SimpleToml;
+import pwt.netopt.core.protocol.NetOptConstants;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * {@code config/pwt-netopt.toml} 无反射配置读取。
+ */
+public final class NetOptFabricConfig {
+    public enum ServerMode {
+        BEHIND_VELOCITY,
+        STANDALONE
+    }
+
+    private static final String DEFAULT_TOML = """
+            # pwt-netopt Fabric 双端配置
+            debug-pipeline = false
+
+            [server]
+            # BEHIND_VELOCITY（默认）：强制无视原版压缩阈值（等效 -1），内网零压缩批量写出
+            # STANDALONE：无 Velocity 直连模式，启用 netopt-core 协商、微批合帧与流式 Zstd
+            mode = "BEHIND_VELOCITY"
+            async-send-enabled = true
+            queue-soft-limit = 16384
+            queue-hard-limit = 65536
+            queue-flush-threshold = 256
+            queue-max-pending-bytes = 4194304
+            # 已验证不可变的第三方 CustomPayload 通道白名单（允许进入 A 类异步序列化）
+            immutable-custom-payloads = []
+            # STANDALONE 模式下是否强制要求客户端安装模组
+            standalone-required = false
+            standalone-handshake-timeout-ms = 3000
+
+            [compression]
+            enabled = true
+            window-log = 16
+            level = 1
+            fast-level = -1
+            s2c-compress-threshold = 48
+            c2s-compress-threshold = 256
+            flush-threshold-bytes = 16384
+            max-batch-bytes = 65536
+            flush-interval-ms = 8
+            """;
+
+    private volatile boolean debugPipeline;
+    private volatile ServerMode serverMode = ServerMode.BEHIND_VELOCITY;
+    private volatile boolean asyncSendEnabled = true;
+    private volatile int queueSoftLimit = 16384;
+    private volatile int queueHardLimit = 65536;
+    private volatile int queueFlushThreshold = 256;
+    private volatile int queueMaxPendingBytes = 4 * 1024 * 1024;
+    private volatile Set<String> immutableCustomPayloads = Set.of();
+    private volatile boolean standaloneRequired = false;
+    private volatile int standaloneHandshakeTimeoutMs = 3000;
+    private volatile NetOptCodecConfig codecConfig = NetOptCodecConfig.defaultS2c(true, true);
+
+    private final Path configPath;
+
+    public NetOptFabricConfig(Path configDir) {
+        this.configPath = configDir.resolve("pwt-netopt.toml");
+    }
+
+    public synchronized void load() throws IOException {
+        SimpleToml toml = SimpleToml.loadOrCreate(configPath, DEFAULT_TOML);
+        this.debugPipeline = toml.getBoolean("debug-pipeline", false);
+
+        String modeRaw = toml.getString("server.mode", "BEHIND_VELOCITY").toUpperCase(Locale.ROOT);
+        this.serverMode = "STANDALONE".equals(modeRaw) ? ServerMode.STANDALONE : ServerMode.BEHIND_VELOCITY;
+        this.asyncSendEnabled = toml.getBoolean("server.async-send-enabled", true);
+        this.queueSoftLimit = Math.max(1024, toml.getInt("server.queue-soft-limit", 16384));
+        this.queueHardLimit = Math.max(this.queueSoftLimit + 1024, toml.getInt("server.queue-hard-limit", 65536));
+        this.queueFlushThreshold = Math.max(16, Math.min(4096, toml.getInt("server.queue-flush-threshold", 256)));
+        this.queueMaxPendingBytes = Math.max(256 * 1024, toml.getInt("server.queue-max-pending-bytes", 4 * 1024 * 1024));
+
+        Set<String> whitelist = new LinkedHashSet<>();
+        for (String ch : toml.getStringList("server.immutable-custom-payloads")) {
+            if (!ch.isBlank()) {
+                whitelist.add(ch.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        this.immutableCustomPayloads = Set.copyOf(whitelist);
+        this.standaloneRequired = toml.getBoolean("server.standalone-required", false);
+        this.standaloneHandshakeTimeoutMs = Math.max(500, Math.min(15000,
+                toml.getInt("server.standalone-handshake-timeout-ms", 3000)));
+
+        boolean zstdEnabled = toml.getBoolean("compression.enabled", true) && ZstdNativeAvailability.isAvailable();
+        int windowLog = clamp(toml.getInt("compression.window-log", NetOptConstants.DEFAULT_WINDOW_LOG), 10, 24);
+        int level = clamp(toml.getInt("compression.level", NetOptConstants.DEFAULT_COMPRESSION_LEVEL), -5, 12);
+        int fastLevel = clamp(toml.getInt("compression.fast-level", NetOptConstants.FAST_COMPRESSION_LEVEL), -5, 5);
+        int s2cThreshold = clamp(toml.getInt("compression.s2c-compress-threshold", NetOptConstants.DEFAULT_S2C_COMPRESS_THRESHOLD), 0, 65536);
+        int c2sThreshold = clamp(toml.getInt("compression.c2s-compress-threshold", NetOptConstants.DEFAULT_C2S_COMPRESS_THRESHOLD), 0, 65536);
+        int maxBatchBytes = clamp(toml.getInt("compression.max-batch-bytes", NetOptConstants.DEFAULT_MAX_BATCH_BYTES), 1024, 1024 * 1024);
+        int flushThreshold = clamp(toml.getInt("compression.flush-threshold-bytes", NetOptConstants.DEFAULT_FLUSH_THRESHOLD_BYTES), 1024, maxBatchBytes);
+        int flushIntervalMs = clamp(toml.getInt("compression.flush-interval-ms", NetOptConstants.DEFAULT_FLUSH_INTERVAL_MS), 0, 100);
+
+        this.codecConfig = new NetOptCodecConfig(
+                zstdEnabled,
+                true,
+                windowLog,
+                level,
+                fastLevel,
+                s2cThreshold,
+                c2sThreshold,
+                flushThreshold,
+                maxBatchBytes,
+                flushIntervalMs,
+                NetOptConstants.DEFAULT_ADAPTIVE_FAST_WATERMARK_BYTES,
+                NetOptConstants.DEFAULT_MAX_FRAME_BYTES,
+                NetOptConstants.DEFAULT_MAX_DECOMPRESSED_BYTES
+        );
+    }
+
+    public boolean debugPipeline() {
+        return debugPipeline;
+    }
+
+    public ServerMode serverMode() {
+        return serverMode;
+    }
+
+    public boolean isBehindVelocity() {
+        return serverMode == ServerMode.BEHIND_VELOCITY;
+    }
+
+    public boolean asyncSendEnabled() {
+        return asyncSendEnabled;
+    }
+
+    public int queueSoftLimit() {
+        return queueSoftLimit;
+    }
+
+    public int queueHardLimit() {
+        return queueHardLimit;
+    }
+
+    public int queueFlushThreshold() {
+        return queueFlushThreshold;
+    }
+
+    public int queueMaxPendingBytes() {
+        return queueMaxPendingBytes;
+    }
+
+    public boolean isImmutableCustomPayload(String channelId) {
+        return channelId != null && immutableCustomPayloads.contains(channelId.toLowerCase(Locale.ROOT));
+    }
+
+    public boolean standaloneRequired() {
+        return standaloneRequired;
+    }
+
+    public int standaloneHandshakeTimeoutMs() {
+        return standaloneHandshakeTimeoutMs;
+    }
+
+    public NetOptCodecConfig codecConfig() {
+        return codecConfig;
+    }
+
+    private static int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
+    }
+}
