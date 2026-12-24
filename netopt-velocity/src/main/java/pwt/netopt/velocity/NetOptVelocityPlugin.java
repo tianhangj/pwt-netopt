@@ -132,10 +132,13 @@ public final class NetOptVelocityPlugin {
                 .repeat(5, TimeUnit.SECONDS)
                 .schedule();
 
-        logger.info("[pwt-netopt] 已启动 (policy={}, zstd={}, pingProbe={})",
+        logger.info("[pwt-netopt] 已启动 (policy={}, zstd={}, pingProbe={}, flushOnChannelFlush={}, backendReadCompleteFlush={}, flushIntervalMs={})",
                 config.policy(),
                 ZstdNativeAvailability.isAvailable() && config.codecConfig().zstdEnabled(),
-                channelAccessor.supportsPingProbe());
+                channelAccessor.supportsPingProbe(),
+                config.codecConfig().flushOnChannelFlush(),
+                config.backendReadCompleteFlush(),
+                config.codecConfig().flushIntervalMs());
     }
 
     @Subscribe
@@ -168,22 +171,40 @@ public final class NetOptVelocityPlugin {
             return null;
         }
 
+        // P1-6：发包前先确保具备可切换条件（拿到活跃客户端 Channel），避免无 Channel 时挂起无超时的 EventTask
+        Channel clientChannel = channelAccessor.getClientChannel(player);
+        if (clientChannel == null || !clientChannel.isActive()) {
+            logger.error("[pwt-netopt] 玩家 {} 无法获取活跃 Netty Channel，跳过 NetOpt 切换。", player.getUsername());
+            session.forceState(NetOptSession.State.VANILLA_FALLBACK);
+            if (!isExempt(player)) {
+                session.forceState(NetOptSession.State.DISCONNECTED);
+                player.disconnect(Component.text("pwt-netopt 代理内部通道访问失败，请联系管理员检查 Velocity 版本兼容性。"));
+            }
+            return null;
+        }
+
         // 首次进入 CONFIGURATION：执行 1-RTT 探测 + Stop-and-Wait 协议切换
         if (!session.compareAndSetState(NetOptSession.State.NEW, NetOptSession.State.NEGOTIATING)) {
             return null;
         }
 
-        Channel clientChannel = channelAccessor.getClientChannel(player);
         session.setClientChannel(clientChannel);
 
         CompletableFuture<Void> gate = new CompletableFuture<>();
         session.beginNegotiation(gate);
 
+        // 断线兜底：通道关闭时立即释放挂起的 EventTask
+        clientChannel.closeFuture().addListener(f -> session.completeNegotiation());
+
+        // P1-2：固化协商快照，确保 negotiate_v1 通告的 windowLog/maxBatchBytes/caps 与最终激活严格一致（免疫 /netopt reload）
         NetOptCodecConfig baseCfg = config.codecConfig();
-        NegotiatePayload negotiate = NegotiatePayload.createDefault(baseCfg.zstdEnabled(), baseCfg.maxBatchBytes());
+        NegotiatePayload negotiate = NegotiatePayload.create(
+                baseCfg.zstdEnabled(), baseCfg.windowLog(), baseCfg.maxBatchBytes());
+        session.setNegotiationSnapshot(new NetOptSession.NegotiationSnapshot(
+                baseCfg, negotiate.caps(), negotiate.windowLog(), negotiate.maxBatchBytes()));
 
         // 1. 挂载 1-RTT Pong 哨兵探针（如果支持）
-        if (clientChannel != null && channelAccessor.supportsPingProbe()) {
+        if (channelAccessor.supportsPingProbe()) {
             switcher.attachPongProbe(
                     clientChannel,
                     channelAccessor,
@@ -196,7 +217,7 @@ public final class NetOptVelocityPlugin {
         player.sendPluginMessage(CH_NEGOTIATE, negotiate.toBytes());
 
         // 3. 紧随下发 Ping(magicId) 实现 1-RTT 瞬时判定未装模组客户端
-        if (clientChannel != null && channelAccessor.supportsPingProbe()) {
+        if (channelAccessor.supportsPingProbe()) {
             Object pingPkt = channelAccessor.createPingPacket(NetOptConstants.PING_SENTINEL_MAGIC);
             if (pingPkt != null) {
                 clientChannel.eventLoop().execute(() -> {
@@ -207,14 +228,12 @@ public final class NetOptVelocityPlugin {
             }
         }
 
-        // 4. 兜底超时定时器（默认 3000 ms）
-        if (clientChannel != null) {
-            session.setTimeoutTask(clientChannel.eventLoop().schedule(
-                    () -> handleUnmoddedOrTimeout(session),
-                    config.handshakeTimeoutMs(),
-                    TimeUnit.MILLISECONDS
-            ));
-        }
+        // 4. 独立于 Channel 的 Velocity 调度器兜底超时定时器（默认 3000 ms）
+        ScheduledTask timeout = proxy.getScheduler()
+                .buildTask(this, () -> handleUnmoddedOrTimeout(session))
+                .delay(config.handshakeTimeoutMs(), TimeUnit.MILLISECONDS)
+                .schedule();
+        session.setTimeoutCanceller(timeout::cancel);
 
         return EventTask.resumeWhenComplete(gate);
     }
@@ -247,8 +266,9 @@ public final class NetOptVelocityPlugin {
             return;
         }
         session.cancelTimeout();
-        if (session.clientChannel() != null) {
-            switcher.removePongProbe(session.clientChannel());
+        Channel ch = session.clientChannel();
+        if (ch != null) {
+            switcher.removePongProbe(ch);
         }
 
         AckPayload ack;
@@ -267,26 +287,49 @@ public final class NetOptVelocityPlugin {
             return;
         }
 
-        // 双方能力交集（若服务端或客户端任一端不支持 Zstd，则自动降级为 batch-only）
-        byte serverCaps = config.codecConfig().zstdEnabled() ? NetOptConstants.CAP_ALL : NetOptConstants.CAP_BATCH_FRAME;
-        byte negotiatedCaps = (byte) (serverCaps & ack.acceptedCaps());
+        NetOptSession.NegotiationSnapshot snapshot = session.negotiationSnapshot();
+        if (snapshot == null || ch == null || !ch.isActive()) {
+            session.forceState(NetOptSession.State.DISCONNECTED);
+            session.completeNegotiation();
+            return;
+        }
+
+        // 双方能力交集（基于握手快照而非可变实时配置）
+        byte negotiatedCaps = (byte) (snapshot.announcedCaps() & ack.acceptedCaps());
         if (negotiatedCaps == 0) {
             handleFallbackOrKick(session, null);
             return;
         }
+
+        // P1-4：将模组安装准入与可用压缩能力分离。
+        // 客户端已返回合法 ack_v1 证明已安装模组；若任一端缺少 Zstd，默认不切换为无压缩 batch-only（避免流量暴涨 4-7x），
+        // 而是不发送 switch_v1，双方保留原版 zlib 压缩并静默继续游玩。
+        if ((negotiatedCaps & NetOptConstants.CAP_ZSTD_STREAM) == 0 && !config.allowBatchOnlyFallback()) {
+            session.forceState(NetOptSession.State.VANILLA_FALLBACK);
+            switcher.injectVanillaProbes(ch, session);
+            logger.warn("[pwt-netopt] 玩家 {} 已安装模组但双方无共同 Zstd 能力 (serverCaps=0x{}, clientCaps=0x{})，保留原版压缩不切换传输层。",
+                    session.username(),
+                    String.format("%02X", snapshot.announcedCaps()),
+                    String.format("%02X", ack.acceptedCaps()));
+            session.completeNegotiation();
+            return;
+        }
+
         session.setAcceptedCaps(negotiatedCaps);
 
-        // 重设 switch_ready 兜底超时，发送 Stop-and-Wait 屏障包 switch_v1
-        Channel ch = session.clientChannel();
-        if (ch != null) {
-            session.setTimeoutTask(ch.eventLoop().schedule(() -> {
-                if (session.state() == NetOptSession.State.SWITCHING) {
-                    logger.warn("[pwt-netopt] 玩家 {} 等待 switch_ready_v1 超时，断开连接。", session.username());
-                    session.player().disconnect(renderKickMessage());
-                    session.completeNegotiation();
-                }
-            }, config.handshakeTimeoutMs(), TimeUnit.MILLISECONDS));
-        }
+        // 重设 switch_ready 独立兜底超时，发送 Stop-and-Wait 屏障包 switch_v1
+        ScheduledTask switchTimeout = proxy.getScheduler()
+                .buildTask(this, () -> {
+                    if (session.state() == NetOptSession.State.SWITCHING) {
+                        logger.warn("[pwt-netopt] 玩家 {} 等待 switch_ready_v1 超时，断开连接。", session.username());
+                        session.forceState(NetOptSession.State.DISCONNECTED);
+                        session.player().disconnect(renderKickMessage());
+                        session.completeNegotiation();
+                    }
+                })
+                .delay(config.handshakeTimeoutMs(), TimeUnit.MILLISECONDS)
+                .schedule();
+        session.setTimeoutCanceller(switchTimeout::cancel);
 
         session.player().sendPluginMessage(CH_SWITCH, EMPTY_BYTES);
     }
@@ -298,30 +341,33 @@ public final class NetOptVelocityPlugin {
         session.cancelTimeout();
 
         Channel ch = session.clientChannel();
-        if (ch == null || !ch.isActive()) {
+        NetOptSession.NegotiationSnapshot snapshot = session.negotiationSnapshot();
+        if (ch == null || !ch.isActive() || snapshot == null) {
+            session.forceState(NetOptSession.State.DISCONNECTED);
+            session.player().disconnect(Component.text("pwt-netopt 传输层切换时连接状态异常，请重连。"));
             session.completeNegotiation();
             return;
         }
 
-        NetOptCodecConfig base = config.codecConfig();
-        NetOptCodecConfig activeCfg = new NetOptCodecConfig(
-                (session.acceptedCaps() & NetOptConstants.CAP_ZSTD_STREAM) != 0 && base.zstdEnabled(),
-                (session.acceptedCaps() & NetOptConstants.CAP_BATCH_FRAME) != 0,
-                base.windowLog(),
-                base.compressionLevel(),
-                base.fastCompressionLevel(),
-                base.s2cCompressThreshold(),
-                base.c2sCompressThreshold(),
-                base.flushThresholdBytes(),
-                base.maxBatchBytes(),
-                base.flushIntervalMs(),
-                base.adaptiveFastWatermarkBytes(),
-                base.maxFrameBytes(),
-                base.maxDecompressedBytes(),
-                base.flushOnChannelFlush()
+        // P1-2：严格使用握手开始时固化的快照构建编解码器，与客户端收到的 negotiate_v1 参数 100% 一致
+        NetOptCodecConfig activeCfg = snapshot.codecConfig().withNegotiated(
+                session.acceptedCaps(),
+                snapshot.announcedWindowLog(),
+                snapshot.announcedMaxBatchBytes()
         );
 
-        switcher.switchToNetOpt(ch, session, activeCfg, session::completeNegotiation);
+        // P1-6：切换失败时断开会话并释放 gate，严禁以半切换状态继续进入 PLAY
+        switcher.switchToNetOpt(
+                ch,
+                session,
+                activeCfg,
+                session::completeNegotiation,
+                err -> {
+                    logger.error("[pwt-netopt] 玩家 {} 传输层切换失败，已断开会话。", session.username(), err);
+                    session.player().disconnect(Component.text("pwt-netopt 传输层切换失败，请重新连接。"));
+                    session.completeNegotiation();
+                }
+        );
     }
 
     private void handleUnmoddedOrTimeout(NetOptSession session) {
@@ -334,6 +380,7 @@ public final class NetOptVelocityPlugin {
     private void handleFallbackOrKick(NetOptSession session, String customReason) {
         session.forceState(NetOptSession.State.VANILLA_FALLBACK);
         if (customReason != null && config.policy() == VelocityPluginConfig.Policy.REQUIRED && !isExempt(session.player())) {
+            session.forceState(NetOptSession.State.DISCONNECTED);
             session.player().disconnect(Component.text(customReason));
             session.completeNegotiation();
             return;
@@ -383,7 +430,7 @@ public final class NetOptVelocityPlugin {
         Optional<ServerConnection> current = player.getCurrentServer();
         current.ifPresent(sc -> {
             session.setCurrentServerName(sc.getServerInfo().getName());
-            if (session.state() == NetOptSession.State.ACTIVE) {
+            if (session.state() == NetOptSession.State.ACTIVE && config.backendReadCompleteFlush()) {
                 Channel backendCh = channelAccessor.getBackendChannel(sc);
                 if (backendCh != null) {
                     switcher.attachBackendTickFlush(backendCh, session);

@@ -154,6 +154,10 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
         super.handlerRemoved0(ctx);
     }
 
+    public void close() {
+        closeZstd();
+    }
+
     private void closeZstd() {
         ZstdStreamContext z = this.zstd;
         this.zstd = null;

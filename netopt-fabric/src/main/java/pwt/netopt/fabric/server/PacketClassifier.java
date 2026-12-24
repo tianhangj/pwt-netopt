@@ -82,7 +82,8 @@ public final class PacketClassifier {
     }
 
     public static boolean isBarrier(Packet<?> packet) {
-        return packet instanceof ClientboundStartConfigurationPacket
+        return packet.isTerminal()
+                || packet instanceof ClientboundStartConfigurationPacket
                 || packet instanceof ClientboundFinishConfigurationPacket
                 || packet instanceof ClientboundDisconnectPacket
                 || packet instanceof ClientboundBundleDelimiterPacket
@@ -90,7 +91,8 @@ public final class PacketClassifier {
     }
 
     public static boolean isPriorityP0(Packet<?> packet) {
-        return packet instanceof ClientboundKeepAlivePacket
+        return packet.isTerminal()
+                || packet instanceof ClientboundKeepAlivePacket
                 || packet instanceof ClientboundPongResponsePacket
                 || packet instanceof ClientboundBlockChangedAckPacket
                 || packet instanceof ClientboundPlayerPositionPacket
@@ -137,22 +139,60 @@ public final class PacketClassifier {
     }
 
     /**
+     * 估算未预编码对象包（A 类 / D 类）的内存与待写字节开销，避免区块等大对象包以 0 B 逃逸背压计数。
+     */
+    public static int estimatePacketBytes(Packet<?> packet) {
+        if (packet instanceof ClientboundLevelChunkWithLightPacket chunk) {
+            try {
+                return Math.max(4096, chunk.getChunkData().getReadBuffer().readableBytes() + 4096);
+            } catch (Throwable ignored) {
+                return 32768;
+            }
+        }
+        if (packet instanceof ClientboundLightUpdatePacket) {
+            return 4096;
+        }
+        if (packet instanceof ClientboundSectionBlocksUpdatePacket) {
+            return 512;
+        }
+        if (packet instanceof ClientboundBundlePacket) {
+            return 1024;
+        }
+        return 64;
+    }
+
+    /**
+     * 主线程预编码结果：显式区分成功缓冲区与失败异常，严禁将预编码失败的可变包回退投递至异步线程。
+     */
+    public record PreEncodeResult(ByteBuf encoded, Throwable error) {
+        public boolean isSuccess() {
+            return encoded != null && error == null;
+        }
+    }
+
+    /**
      * 在主线程将可变包或第三方 CustomPayload 预编码为不可变的 Pooled Direct {@link ByteBuf}。
-     * 若当前协议上下文尚未就绪或编码失败，返回 {@code null}（调用方回退至安全同步路径）。
      */
     @SuppressWarnings({"unchecked", "rawtypes"})
-    public static ByteBuf preEncodeOnMainThread(Channel channel, ProtocolInfo<?> protocolInfo, Packet<?> packet) {
+    public static PreEncodeResult preEncodeOnMainThreadDetailed(Channel channel, ProtocolInfo<?> protocolInfo, Packet<?> packet) {
         if (channel == null || protocolInfo == null) {
-            return null;
+            return new PreEncodeResult(null, new IllegalStateException("Channel or outbound ProtocolInfo is not ready"));
         }
         ByteBuf buf = channel.alloc().directBuffer(128);
         try {
             StreamCodec codec = protocolInfo.codec();
             codec.encode(buf, packet);
-            return buf;
+            return new PreEncodeResult(buf, null);
         } catch (Throwable t) {
             buf.release();
-            return null;
+            return new PreEncodeResult(null, t);
         }
+    }
+
+    /**
+     * 保留兼容签名。
+     */
+    public static ByteBuf preEncodeOnMainThread(Channel channel, ProtocolInfo<?> protocolInfo, Packet<?> packet) {
+        return preEncodeOnMainThreadDetailed(channel, protocolInfo, packet).encoded();
     }
 }

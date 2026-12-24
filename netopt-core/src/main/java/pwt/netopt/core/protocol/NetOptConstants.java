@@ -28,16 +28,20 @@ public final class NetOptConstants {
     public static final int PING_SENTINEL_MAGIC = 0x5057544E;
 
     // 默认流式 Zstd 与合帧参数
-    public static final byte DEFAULT_WINDOW_LOG = 16; // 64 KB 滑动窗口
-    public static final int DEFAULT_COMPRESSION_LEVEL = 1;
-    public static final int FAST_COMPRESSION_LEVEL = -1;
+    public static final int MIN_WINDOW_LOG = 10;
+    public static final int MAX_WINDOW_LOG = 22;
+    public static final byte DEFAULT_WINDOW_LOG = 20; // 1 MB 滑动窗口
+    public static final int DEFAULT_COMPRESSION_LEVEL = 3;
+    /** 保留向后兼容常量（流式 Zstd 已禁用中途降级，始终稳定使用协商后的 compressionLevel）。 */
+    public static final int FAST_COMPRESSION_LEVEL = DEFAULT_COMPRESSION_LEVEL;
     public static final int DEFAULT_BATCH_INITIAL_CAPACITY = 4096;
     public static final int DEFAULT_FLUSH_THRESHOLD_BYTES = 16 * 1024; // 16 KB
     public static final int DEFAULT_MAX_BATCH_BYTES = 64 * 1024; // 64 KB
     public static final int DEFAULT_S2C_COMPRESS_THRESHOLD = 48; // 48 B
     public static final int DEFAULT_C2S_COMPRESS_THRESHOLD = 256; // 256 B
-    public static final int DEFAULT_FLUSH_INTERVAL_MS = 8; // 兜底微批定时器 8ms
-    public static final int DEFAULT_ADAPTIVE_FAST_WATERMARK_BYTES = 48 * 1024;
+    public static final int DEFAULT_FLUSH_INTERVAL_MS = 15; // 默认微批聚合时间窗 15ms
+    /** 保留向后兼容常量（流式 Zstd 已禁用中途降级）。 */
+    public static final int DEFAULT_ADAPTIVE_FAST_WATERMARK_BYTES = Integer.MAX_VALUE;
 
     // 安全限制
     public static final int DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024; // 8 MB

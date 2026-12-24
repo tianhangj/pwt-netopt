@@ -6,13 +6,16 @@ import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
+import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.codec.ZstdNativeAvailability;
 import pwt.netopt.velocity.config.VelocityPluginConfig;
 import pwt.netopt.velocity.pipeline.NetOptSession;
+import pwt.netopt.velocity.stats.RollingTrafficWindow;
 import pwt.netopt.velocity.stats.SqliteTrafficStorage;
 import pwt.netopt.velocity.stats.TrafficAggregator;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -20,20 +23,27 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * {@code /netopt} 管理与流量统计指令：
+ * {@code /netopt} 状态查看（所有玩家可用）与管理统计指令（管理员权限 {@code netopt.admin}）：
  * <ul>
- *   <li>{@code /netopt allow <player>}</li>
- *   <li>{@code /netopt revoke <player>}</li>
- *   <li>{@code /netopt reload}</li>
- *   <li>{@code /netopt status [player]}</li>
- *   <li>{@code /netopt stats [server|all] [hours]}</li>
- *   <li>{@code /netopt top [server|all] [hours]}</li>
- *   <li>{@code /netopt player <name> [hours]}</li>
- *   <li>{@code /netopt export [hours]}</li>
- *   <li>{@code /netopt flush}</li>
+ *   <li><b>公共指令（所有玩家可用）</b>：
+ *     <ul>
+ *       <li>{@code /netopt} / {@code /netopt status}：查看自己与服务器整体的状态及 1m/5m/1h 实时流量指标</li>
+ *       <li>{@code /netopt status me} / {@code /netopt me}：仅查看自己的状态与 1m/5m/1h 实时指标</li>
+ *       <li>{@code /netopt status server} / {@code /netopt server}：仅查看服务器整体状态与 1m/5m/1h 实时指标</li>
+ *       <li>{@code /netopt help}：查看可用指令说明</li>
+ *     </ul>
+ *   </li>
+ *   <li><b>管理指令（需 {@code netopt.admin} 或控制台）</b>：
+ *     {@code status <玩家名>}、{@code allow}、{@code revoke}、{@code reload}、{@code stats}、{@code top}、{@code player}、{@code export}、{@code flush}
+ *   </li>
  * </ul>
  */
 public final class NetOptCommand implements SimpleCommand {
+    private static final List<String> PUBLIC_SUBCOMMANDS = List.of("status", "me", "server", "help");
+    private static final List<String> ADMIN_SUBCOMMANDS = List.of(
+            "status", "me", "server", "stats", "top", "player", "allow", "revoke", "reload", "export", "flush", "help"
+    );
+
     private final Object plugin;
     private final ProxyServer proxy;
     private final VelocityPluginConfig config;
@@ -58,9 +68,15 @@ public final class NetOptCommand implements SimpleCommand {
         this.exportDir = exportDir;
     }
 
+    /**
+     * 允许所有玩家使用 {@code /netopt} 查看自己及服务器整体状态；管理子指令在 {@link #execute} 中校验权限。
+     */
     @Override
     public boolean hasPermission(Invocation invocation) {
-        CommandSource src = invocation.source();
+        return true;
+    }
+
+    private boolean isAdmin(CommandSource src) {
         if (!(src instanceof Player)) {
             return true;
         }
@@ -68,14 +84,75 @@ public final class NetOptCommand implements SimpleCommand {
     }
 
     @Override
+    public List<String> suggest(Invocation invocation) {
+        CommandSource src = invocation.source();
+        boolean admin = isAdmin(src);
+        String[] args = invocation.arguments();
+        if (args.length <= 1) {
+            String prefix = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
+            List<String> pool = admin ? ADMIN_SUBCOMMANDS : PUBLIC_SUBCOMMANDS;
+            return pool.stream().filter(s -> s.startsWith(prefix)).toList();
+        }
+        String sub = args[0].toLowerCase(Locale.ROOT);
+        if (args.length == 2 && "status".equals(sub)) {
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            List<String> options = new ArrayList<>();
+            options.add("me");
+            options.add("server");
+            if (admin) {
+                for (Player p : proxy.getAllPlayers()) {
+                    options.add(p.getUsername());
+                }
+            }
+            return options.stream().filter(s -> s.toLowerCase(Locale.ROOT).startsWith(prefix)).toList();
+        }
+        return List.of();
+    }
+
+    @Override
     public void execute(Invocation invocation) {
         CommandSource src = invocation.source();
         String[] args = invocation.arguments();
+        boolean admin = isAdmin(src);
+
         if (args.length == 0) {
-            sendHelp(src);
+            if (src instanceof Player && !admin) {
+                handleStatus(src, new String[]{"status"}, false);
+            } else {
+                sendHelp(src, admin);
+            }
             return;
         }
+
         String sub = args[0].toLowerCase(Locale.ROOT);
+        // 公共只读状态与帮助直接执行（纯内存 O(1) 读取，无 I/O）
+        switch (sub) {
+            case "status" -> {
+                handleStatus(src, args, admin);
+                return;
+            }
+            case "me" -> {
+                handleStatus(src, new String[]{"status", "me"}, admin);
+                return;
+            }
+            case "server" -> {
+                handleStatus(src, new String[]{"status", "server"}, admin);
+                return;
+            }
+            case "help" -> {
+                sendHelp(src, admin);
+                return;
+            }
+            default -> {
+            }
+        }
+
+        if (!admin) {
+            src.sendMessage(Component.text("[pwt-netopt] 你没有权限执行管理指令（需要权限: " + config.adminPermission()
+                    + "）。普通玩家可使用 /netopt status [me|server] 查看实时状态。", NamedTextColor.RED));
+            return;
+        }
+
         proxy.getScheduler().buildTask(plugin, () -> {
             try {
                 switch (sub) {
@@ -83,9 +160,10 @@ public final class NetOptCommand implements SimpleCommand {
                     case "revoke" -> handleRevoke(src, args);
                     case "reload" -> {
                         config.load();
-                        src.sendMessage(Component.text("[pwt-netopt] 配置已重新加载 (policy=" + config.policy() + ")。", NamedTextColor.GREEN));
+                        src.sendMessage(Component.text("[pwt-netopt] 配置已重新加载 (policy=" + config.policy()
+                                + ", windowLog=" + config.codecConfig().windowLog()
+                                + ", level=" + config.codecConfig().compressionLevel() + ")。", NamedTextColor.GREEN));
                     }
-                    case "status" -> handleStatus(src, args);
                     case "flush" -> {
                         aggregator.flushToDatabase();
                         src.sendMessage(Component.text("[pwt-netopt] 内存统计已立即刷盘到 SQLite。", NamedTextColor.GREEN));
@@ -120,7 +198,7 @@ public final class NetOptCommand implements SimpleCommand {
                         Path csv = storage.exportCsv(exportDir, sinceHour(hours));
                         src.sendMessage(Component.text("[pwt-netopt] 已导出 CSV: " + csv.toAbsolutePath(), NamedTextColor.GREEN));
                     }
-                    default -> sendHelp(src);
+                    default -> sendHelp(src, true);
                 }
             } catch (Exception e) {
                 src.sendMessage(Component.text("[pwt-netopt] 执行失败: " + e.getMessage(), NamedTextColor.RED));
@@ -156,32 +234,131 @@ public final class NetOptCommand implements SimpleCommand {
         ));
     }
 
-    private void handleStatus(CommandSource src, String[] args) {
+    private void handleStatus(CommandSource src, String[] args, boolean admin) {
         if (args.length >= 2) {
-            Optional<Player> opt = proxy.getPlayer(args[1]);
+            String target = args[1];
+            if ("me".equalsIgnoreCase(target) || "self".equalsIgnoreCase(target)) {
+                if (src instanceof Player p) {
+                    renderPlayerStatus(src, p, true);
+                } else {
+                    src.sendMessage(Component.text("[pwt-netopt] 控制台无个人会话，已改为展示服务器整体状态。", NamedTextColor.YELLOW));
+                    renderServerStatus(src);
+                }
+                return;
+            }
+            if ("server".equalsIgnoreCase(target) || "all".equalsIgnoreCase(target)) {
+                renderServerStatus(src);
+                return;
+            }
+            // 查询指定玩家：允许玩家查自己，查他人需要管理员权限
+            if (src instanceof Player self && self.getUsername().equalsIgnoreCase(target)) {
+                renderPlayerStatus(src, self, true);
+                return;
+            }
+            if (!admin) {
+                src.sendMessage(Component.text("[pwt-netopt] 普通玩家仅可查看自己或服务器整体状态：/netopt status [me|server]", NamedTextColor.RED));
+                return;
+            }
+            Optional<Player> opt = proxy.getPlayer(target);
             if (opt.isEmpty()) {
-                src.sendMessage(Component.text("[pwt-netopt] 玩家不在线: " + args[1], NamedTextColor.YELLOW));
+                src.sendMessage(Component.text("[pwt-netopt] 玩家不在线: " + target, NamedTextColor.YELLOW));
                 return;
             }
-            Player p = opt.get();
-            NetOptSession s = sessions.get(p.getUniqueId());
-            if (s == null) {
-                src.sendMessage(Component.text("[pwt-netopt] " + p.getUsername() + ": 无会话记录", NamedTextColor.GRAY));
-                return;
-            }
-            src.sendMessage(Component.text(String.format(
-                    "[pwt-netopt] %s | 状态=%s | 模式=%s | 子服=%s | caps=0x%02X",
-                    p.getUsername(), s.state(), s.protocolMode(), s.currentServerName(), s.acceptedCaps()
-            ), NamedTextColor.AQUA));
+            renderPlayerStatus(src, opt.get(), false);
             return;
         }
+
+        // 无参数 /netopt status：玩家同屏展示「我的状态 + 服务器整体状态」，控制台展示「服务器整体状态」
+        if (src instanceof Player p) {
+            renderPlayerStatus(src, p, true);
+        }
+        renderServerStatus(src);
+    }
+
+    private void renderPlayerStatus(CommandSource src, Player p, boolean isSelf) {
+        NetOptSession s = sessions.get(p.getUniqueId());
+        String title = isSelf
+                ? "=== 我的 NetOpt 状态 (" + p.getUsername() + ") ==="
+                : "=== 玩家 NetOpt 状态 (" + p.getUsername() + ") ===";
+        src.sendMessage(Component.text(title, NamedTextColor.GOLD));
+        if (s == null) {
+            src.sendMessage(Component.text("当前无活跃 NetOpt 会话记录。", NamedTextColor.GRAY));
+        } else {
+            NetOptSession.NegotiationSnapshot snap = s.negotiationSnapshot();
+            String codecDetail = (s.state() == NetOptSession.State.ACTIVE && snap != null)
+                    ? String.format(" | 窗口=%d(%s) | 等级=%d",
+                            snap.announcedWindowLog(),
+                            formatBytes(1L << snap.announcedWindowLog()),
+                            snap.codecConfig().compressionLevel())
+                    : "";
+            src.sendMessage(Component.text(String.format(
+                    "协议=%s | 状态=%s | 子服=%s | caps=0x%02X%s",
+                    s.protocolMode(), s.state(), s.currentServerName(), s.acceptedCaps(), codecDetail
+            ), s.state() == NetOptSession.State.ACTIVE ? NamedTextColor.GREEN : NamedTextColor.AQUA));
+        }
+        renderLiveWindows(src, aggregator.playerLiveSummary(p.getUniqueId().toString()));
+    }
+
+    private void renderServerStatus(CommandSource src) {
         long netoptCount = sessions.values().stream().filter(s -> s.state() == NetOptSession.State.ACTIVE).count();
         long vanillaCount = sessions.values().stream().filter(s -> s.state() == NetOptSession.State.VANILLA_FALLBACK).count();
+        NetOptCodecConfig codec = config.codecConfig();
+        src.sendMessage(Component.text("=== 服务器整体 NetOpt 状态 ===", NamedTextColor.GOLD));
         src.sendMessage(Component.text(String.format(
-                "=== pwt-netopt 状态 ===\n策略=%s | Zstd可用=%s | 在线会话=%d (NETOPT=%d, VANILLA=%d) | 豁免列表=%d",
-                config.policy(), ZstdNativeAvailability.isAvailable(),
-                sessions.size(), netoptCount, vanillaCount, config.optionalPlayers().size()
-        ), NamedTextColor.GOLD));
+                "策略=%s | Zstd=%s | 窗口=%d(%s) | 等级=%d | 在线=%d (NETOPT=%d, VANILLA=%d)",
+                config.policy(),
+                ZstdNativeAvailability.isAvailable() && codec.zstdEnabled() ? "启用" : "禁用",
+                codec.windowLog(),
+                formatBytes(1L << codec.windowLog()),
+                codec.compressionLevel(),
+                sessions.size(), netoptCount, vanillaCount
+        ), NamedTextColor.AQUA));
+        renderLiveWindows(src, aggregator.serverLiveSummary());
+    }
+
+    private static void renderLiveWindows(CommandSource src, TrafficAggregator.LiveWindowSummary summary) {
+        renderWindowLine(src, "1m", summary.m1());
+        renderWindowLine(src, "5m", summary.m5());
+        renderWindowLine(src, "1h", summary.h1());
+    }
+
+    private static void renderWindowLine(CommandSource src, String label, RollingTrafficWindow.WindowSnapshot snap) {
+        if (snap.totalPackets() == 0 && snap.totalWire() == 0 && snap.totalRaw() == 0) {
+            src.sendMessage(Component.text(
+                    String.format("• [%s] 暂无流量记录", label),
+                    NamedTextColor.GRAY
+            ));
+            return;
+        }
+        String frameInfo = snap.s2cFrames() > 0
+                ? String.format(", 均 %.1f 包/帧", snap.avgPacketsPerFrame())
+                : "";
+        String compInfo = snap.totalRaw() > 0
+                ? String.format("压缩率 %.1f%% (省 %.1f%%)", snap.compressionRatioPct(), snap.savePct())
+                : "压缩率 N/A";
+
+        String line1 = String.format(
+                "• [%s] 流量 %s (原 %s, 下行 %s / 上行 %s) | 包数 %,d (下行 %,d / 上行 %,d%s)",
+                label,
+                formatBytes(snap.totalWire()),
+                formatBytes(snap.totalRaw()),
+                formatBytes(snap.s2cWire()),
+                formatBytes(snap.c2sWire()),
+                snap.totalPackets(),
+                snap.s2cPackets(),
+                snap.c2sPackets(),
+                frameInfo
+        );
+        String line2 = String.format(
+                "   平均速率 %s (%.1f pkt/s) | 峰值速率 %s (%,d pkt/s) | %s",
+                formatRate(snap.avgWireBytesPerSec()),
+                snap.avgPacketsPerSec(),
+                formatRate(snap.peakWireBytesPerSec()),
+                snap.peakPacketsPerSec(),
+                compInfo
+        );
+        src.sendMessage(Component.text(line1, NamedTextColor.WHITE));
+        src.sendMessage(Component.text(line2, NamedTextColor.GRAY));
     }
 
     private static void renderComparison(CommandSource src, String title, List<SqliteTrafficStorage.ModeSummaryRow> rows) {
@@ -190,14 +367,21 @@ public final class NetOptCommand implements SimpleCommand {
             src.sendMessage(Component.text("暂无记录。", NamedTextColor.GRAY));
             return;
         }
+        SqliteTrafficStorage.ModeSummaryRow netoptRow = null;
+        SqliteTrafficStorage.ModeSummaryRow vanillaRow = null;
         for (SqliteTrafficStorage.ModeSummaryRow r : rows) {
+            if ("NETOPT".equals(r.protocolMode()) && "NETOPT".equals(r.label())) {
+                netoptRow = r;
+            } else if ("VANILLA".equals(r.protocolMode()) && "VANILLA".equals(r.label())) {
+                vanillaRow = r;
+            }
             String rateStr = r.activeSec() > 0
                     ? String.format(" | 人均 %.2f KB/s", (r.s2cWire() / 1024.0) / r.activeSec())
                     : "";
             String frameStr = r.s2cFrames() > 0
                     ? String.format(" | 均 %.1f 包/帧", r.avgPktsPerFrame())
                     : "";
-            String line = String.format("• %s [%s] | 下行 %s (原%s, 省%.1f%%) [%d包/%d帧%s]%s | 上行 %s [%d包]",
+            String line = String.format("• %s [%s] | 下行 %s (原包%s, 较原包省%.1f%%) [%d包/%d帧%s]%s | 上行 %s [%d包]",
                     r.label(),
                     r.protocolMode(),
                     formatBytes(r.s2cWire()),
@@ -211,19 +395,43 @@ public final class NetOptCommand implements SimpleCommand {
                     r.c2sPackets());
             src.sendMessage(Component.text(line, "NETOPT".equals(r.protocolMode()) ? NamedTextColor.GREEN : NamedTextColor.AQUA));
         }
+        if (netoptRow != null && vanillaRow != null
+                && netoptRow.s2cRaw() > 0 && vanillaRow.s2cRaw() > 0 && vanillaRow.s2cWire() > 0) {
+            double netoptRatio = (double) netoptRow.s2cWire() / netoptRow.s2cRaw();
+            double vanillaRatio = (double) vanillaRow.s2cWire() / vanillaRow.s2cRaw();
+            double relSavePct = (1.0 - netoptRatio / vanillaRatio) * 100.0;
+            StringBuilder cmp = new StringBuilder(String.format(
+                    "↳ 相对 VANILLA 基线差值: 压缩后体积比 %.2f%% vs %.2f%% (相对原版再省 %.1f%%)",
+                    netoptRatio * 100.0, vanillaRatio * 100.0, relSavePct));
+            if (netoptRow.activeSec() > 0 && vanillaRow.activeSec() > 0) {
+                double netoptKbps = (netoptRow.s2cWire() / 1024.0) / netoptRow.activeSec();
+                double vanillaKbps = (vanillaRow.s2cWire() / 1024.0) / vanillaRow.activeSec();
+                if (vanillaKbps > 0) {
+                    double kbpsSavePct = (1.0 - netoptKbps / vanillaKbps) * 100.0;
+                    cmp.append(String.format(" | 人均速率 %.2f vs %.2f KB/s (%.1f%%)",
+                            netoptKbps, vanillaKbps, kbpsSavePct));
+                }
+            }
+            src.sendMessage(Component.text(cmp.toString(), NamedTextColor.YELLOW));
+        }
     }
 
-    private static void sendHelp(CommandSource src) {
+    private static void sendHelp(CommandSource src, boolean admin) {
         src.sendMessage(Component.text("=== pwt-netopt 指令 ===", NamedTextColor.GOLD));
-        src.sendMessage(Component.text("/netopt status [玩家名] - 查看插件与玩家协议状态", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt allow <玩家名|UUID> - 加入豁免名单（允许原版回退）", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt revoke <玩家名|UUID> - 移除豁免名单", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt reload - 重载配置", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt stats [子服|all] [小时数] - 对比 NETOPT 与 VANILLA", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt top [子服|all] [小时数] - Top 10 耗流玩家", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt player <玩家名> [小时数] - 指定玩家统计", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt export [小时数] - 导出 CSV", NamedTextColor.WHITE));
-        src.sendMessage(Component.text("/netopt flush - 立即刷盘 SQLite", NamedTextColor.WHITE));
+        src.sendMessage(Component.text("/netopt status [me|server] - 查看自己与服务器整体的实时状态与 1m/5m/1h 流量统计", NamedTextColor.WHITE));
+        src.sendMessage(Component.text("/netopt me - 仅查看自己的状态与 1m/5m/1h 统计", NamedTextColor.WHITE));
+        src.sendMessage(Component.text("/netopt server - 仅查看服务器整体状态与 1m/5m/1h 统计", NamedTextColor.WHITE));
+        if (admin) {
+            src.sendMessage(Component.text("/netopt status <玩家名> - 查看指定在线玩家状态与 1m/5m/1h 统计", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt allow <玩家名|UUID> - 加入豁免名单（允许原版回退）", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt revoke <玩家名|UUID> - 移除豁免名单", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt reload - 重载配置", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt stats [子服|all] [小时数] - 对比 NETOPT 与 VANILLA", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt top [子服|all] [小时数] - Top 10 耗流玩家", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt player <玩家名> [小时数] - 指定玩家历史统计", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt export [小时数] - 导出 CSV", NamedTextColor.AQUA));
+            src.sendMessage(Component.text("/netopt flush - 立即刷盘 SQLite", NamedTextColor.AQUA));
+        }
     }
 
     private static long sinceHour(int hours) {
@@ -241,9 +449,16 @@ public final class NetOptCommand implements SimpleCommand {
     private static String formatBytes(long bytes) {
         if (bytes < 1024) return bytes + " B";
         double kb = bytes / 1024.0;
-        if (kb < 1024) return String.format("%.1f KB", kb);
+        if (kb < 1024) return String.format(Locale.ROOT, "%.1f KB", kb);
         double mb = kb / 1024.0;
-        if (mb < 1024) return String.format("%.2f MB", mb);
-        return String.format("%.2f GB", mb / 1024.0);
+        if (mb < 1024) return String.format(Locale.ROOT, "%.2f MB", mb);
+        return String.format(Locale.ROOT, "%.2f GB", mb / 1024.0);
+    }
+
+    private static String formatRate(double bytesPerSec) {
+        if (bytesPerSec < 1024.0) return String.format(Locale.ROOT, "%.0f B/s", bytesPerSec);
+        double kb = bytesPerSec / 1024.0;
+        if (kb < 1024.0) return String.format(Locale.ROOT, "%.1f KB/s", kb);
+        return String.format(Locale.ROOT, "%.2f MB/s", kb / 1024.0);
     }
 }

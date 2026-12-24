@@ -38,16 +38,22 @@ public final class VelocityPluginConfig {
 
             [compression]
             enabled = true
-            window-log = 16
-            level = 1
-            fast-level = -1
+            window-log = 20
+            level = 3
             s2c-compress-threshold = 48
             c2s-compress-threshold = 256
             flush-threshold-bytes = 16384
             max-batch-bytes = 65536
-            flush-interval-ms = 8
+            flush-interval-ms = 15
+            # 默认由 flush-interval-ms + flush-threshold-bytes 控制微批合帧；
+            # 仅当后端启用每 Tick 单次 flush 合并或追求极限最低延迟时再开启（开启后每次后端 TCP channelReadComplete 都会立即刷出批帧）
+            backend-read-complete-flush = false
+            # 默认关闭以避免上游逐包 channel.flush() 打碎微批合帧；仅在排查异常延迟时才需开启
             flush-on-channel-flush = false
-            adaptive-fast-watermark-bytes = 49152
+            allow-batch-only-fallback = false
+            # 以下旧配置项已废弃（流式 Zstd 不再中途降级压缩等级），保留以兼容旧配置文件
+            # fast-level = 3
+            # adaptive-fast-watermark-bytes = 2147483647
             max-frame-bytes = 8388608
             max-decompressed-bytes = 16777216
 
@@ -64,6 +70,8 @@ public final class VelocityPluginConfig {
     private volatile String kickMessage;
     private volatile int handshakeTimeoutMs;
     private volatile boolean debugPipeline;
+    private volatile boolean backendReadCompleteFlush;
+    private volatile boolean allowBatchOnlyFallback;
     private volatile NetOptCodecConfig codecConfig;
     private volatile int statsFlushIntervalSeconds;
     private volatile int statsRetentionDays;
@@ -97,16 +105,21 @@ public final class VelocityPluginConfig {
         this.debugPipeline = toml.getBoolean("debug-pipeline", false);
 
         boolean zstdEnabled = toml.getBoolean("compression.enabled", true) && ZstdNativeAvailability.isAvailable();
-        int windowLog = clamp(toml.getInt("compression.window-log", NetOptConstants.DEFAULT_WINDOW_LOG), 10, 24);
+        int windowLog = clamp(
+                toml.getInt("compression.window-log", NetOptConstants.DEFAULT_WINDOW_LOG),
+                NetOptConstants.MIN_WINDOW_LOG,
+                NetOptConstants.MAX_WINDOW_LOG
+        );
         int level = clamp(toml.getInt("compression.level", NetOptConstants.DEFAULT_COMPRESSION_LEVEL), -5, 12);
-        int fastLevel = clamp(toml.getInt("compression.fast-level", NetOptConstants.FAST_COMPRESSION_LEVEL), -5, 5);
+        // 兼容旧配置文件中的 fast-level / adaptive-fast-watermark-bytes（静默忽略，不再中途降级压缩等级）
         int s2cThreshold = clamp(toml.getInt("compression.s2c-compress-threshold", NetOptConstants.DEFAULT_S2C_COMPRESS_THRESHOLD), 0, 65536);
         int c2sThreshold = clamp(toml.getInt("compression.c2s-compress-threshold", NetOptConstants.DEFAULT_C2S_COMPRESS_THRESHOLD), 0, 65536);
         int maxBatchBytes = clamp(toml.getInt("compression.max-batch-bytes", NetOptConstants.DEFAULT_MAX_BATCH_BYTES), 1024, 1024 * 1024);
         int flushThreshold = clamp(toml.getInt("compression.flush-threshold-bytes", NetOptConstants.DEFAULT_FLUSH_THRESHOLD_BYTES), 1024, maxBatchBytes);
         int flushIntervalMs = clamp(toml.getInt("compression.flush-interval-ms", NetOptConstants.DEFAULT_FLUSH_INTERVAL_MS), 0, 100);
+        this.backendReadCompleteFlush = toml.getBoolean("compression.backend-read-complete-flush", false);
         boolean flushOnChannelFlush = toml.getBoolean("compression.flush-on-channel-flush", false);
-        int adaptiveWatermark = clamp(toml.getInt("compression.adaptive-fast-watermark-bytes", NetOptConstants.DEFAULT_ADAPTIVE_FAST_WATERMARK_BYTES), 1024, maxBatchBytes);
+        this.allowBatchOnlyFallback = toml.getBoolean("compression.allow-batch-only-fallback", false);
         int maxFrameBytes = clamp(toml.getInt("compression.max-frame-bytes", NetOptConstants.DEFAULT_MAX_FRAME_BYTES), 65536, 32 * 1024 * 1024);
         int maxDecompressedBytes = clamp(toml.getInt("compression.max-decompressed-bytes", NetOptConstants.DEFAULT_MAX_DECOMPRESSED_BYTES), 65536, 64 * 1024 * 1024);
 
@@ -115,13 +128,13 @@ public final class VelocityPluginConfig {
                 true,
                 windowLog,
                 level,
-                fastLevel,
+                level,
                 s2cThreshold,
                 c2sThreshold,
                 flushThreshold,
                 maxBatchBytes,
                 flushIntervalMs,
-                adaptiveWatermark,
+                NetOptConstants.DEFAULT_ADAPTIVE_FAST_WATERMARK_BYTES,
                 maxFrameBytes,
                 maxDecompressedBytes,
                 flushOnChannelFlush
@@ -241,6 +254,14 @@ public final class VelocityPluginConfig {
 
     public boolean debugPipeline() {
         return debugPipeline;
+    }
+
+    public boolean backendReadCompleteFlush() {
+        return backendReadCompleteFlush;
+    }
+
+    public boolean allowBatchOnlyFallback() {
+        return allowBatchOnlyFallback;
     }
 
     public NetOptCodecConfig codecConfig() {

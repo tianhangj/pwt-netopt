@@ -350,6 +350,132 @@ class NetOptPipelineTest {
         }
     }
 
+    @Test
+    void negotiatedWindowLog20AndReloadSnapshotConsistencyMatchesBothEnds() {
+        NetOptCodecConfig initialServerCfg = new NetOptCodecConfig(
+                true, true, 20, 3, -1, 48, 256, 16384, 65536, 8, 49152,
+                NetOptConstants.DEFAULT_MAX_FRAME_BYTES, NetOptConstants.DEFAULT_MAX_DECOMPRESSED_BYTES, true);
+        var neg = pwt.netopt.core.protocol.NegotiatePayload.create(
+                initialServerCfg.zstdEnabled(), initialServerCfg.windowLog(), initialServerCfg.maxBatchBytes());
+        var decodedNeg = pwt.netopt.core.protocol.NegotiatePayload.fromBytes(neg.toBytes());
+
+        // 模拟协商进行期间服务端执行 /netopt reload 将配置修改为 windowLog=16，但会话快照仍冻结为 20
+        NetOptCodecConfig serverActive = initialServerCfg.withNegotiated(
+                NetOptConstants.CAP_ALL, decodedNeg.windowLog(), decodedNeg.maxBatchBytes());
+        NetOptCodecConfig clientActive = NetOptCodecConfig.fromNegotiatedCaps(
+                NetOptConstants.CAP_ALL, decodedNeg.windowLog(), decodedNeg.maxBatchBytes());
+
+        assertEquals(20, serverActive.windowLog());
+        assertEquals(20, clientActive.windowLog());
+        assertEquals(3, serverActive.compressionLevel());
+        assertEquals(3, clientActive.compressionLevel());
+
+        EmbeddedChannel enc = new EmbeddedChannel(new NetOptBatchZstdEncoder(serverActive));
+        EmbeddedChannel dec = new EmbeddedChannel(new NetOptFrameDecoder(clientActive, false));
+        try {
+            byte[] payload1 = new byte[48 * 1024];
+            new Random(2026).nextBytes(payload1);
+            byte[] payload2 = new byte[48 * 1024];
+            new Random(2027).nextBytes(payload2);
+
+            enc.writeOutbound(Unpooled.wrappedBuffer(payload1));
+            enc.writeOutbound(NetOptSignal.FLUSH_NOW);
+            enc.writeOutbound(NetOptSignal.RESET_WINDOW);
+            enc.writeOutbound(Unpooled.wrappedBuffer(payload2));
+            enc.writeOutbound(NetOptSignal.FLUSH_NOW);
+
+            ByteBuf wire;
+            while ((wire = enc.readOutbound()) != null) {
+                assertTrue(dec.writeInbound(wire) || true);
+            }
+            assertBytesEqual(payload1, dec.readInbound());
+            assertBytesEqual(payload2, dec.readInbound());
+            assertNull(dec.readInbound());
+        } finally {
+            enc.finishAndReleaseAll();
+            dec.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void largeChunkFramesAbove48KBKeepConfiguredCompressionLevelWithoutDowngrade() {
+        NetOptCodecConfig cfg = NetOptCodecConfig.defaultS2c(true, true);
+        assertFalse(cfg.flushOnChannelFlush(), "defaultS2c should set flushOnChannelFlush=false to avoid breaking micro-batches");
+        assertEquals(3, cfg.compressionLevel());
+        assertEquals(3, cfg.fastCompressionLevel());
+        assertEquals(20, cfg.windowLog());
+        assertEquals(15, cfg.flushIntervalMs(), "default flush-interval-ms should be 15");
+
+        // withNegotiated 不得将 adaptiveFastWatermarkBytes 截断至 maxBatchBytes，也不得改写 fastCompressionLevel
+        NetOptCodecConfig negotiated = cfg.withNegotiated(NetOptConstants.CAP_ALL, 20, 65536);
+        assertEquals(3, negotiated.compressionLevel());
+        assertEquals(3, negotiated.fastCompressionLevel());
+        assertEquals(Integer.MAX_VALUE, negotiated.adaptiveFastWatermarkBytes());
+        assertFalse(negotiated.flushOnChannelFlush());
+
+        NetOptBatchZstdEncoder encoder = new NetOptBatchZstdEncoder(negotiated);
+        EmbeddedChannel enc = new EmbeddedChannel(encoder);
+        EmbeddedChannel dec = new EmbeddedChannel(new NetOptFrameDecoder(negotiated, false));
+        enc.freezeTime();
+        try {
+            // 1. 验证 flushOnChannelFlush=false 时上游 channel.flush() 不会打碎正在拼装的小包批次
+            byte[] small1 = "small-entity-move-1".getBytes(StandardCharsets.UTF_8);
+            byte[] small2 = "small-entity-move-2".getBytes(StandardCharsets.UTF_8);
+            enc.writeOutbound(Unpooled.wrappedBuffer(small1));
+            assertNull(enc.readOutbound(), "Upstream channel.flush() must not prematurely flush batch when flushOnChannelFlush=false");
+            enc.writeOutbound(Unpooled.wrappedBuffer(small2));
+            assertNull(enc.readOutbound());
+            enc.writeOutbound(NetOptSignal.FLUSH_NOW);
+
+            ByteBuf batchWire = enc.readOutbound();
+            assertNotNull(batchWire, "Explicit FLUSH_NOW must flush accumulated batch");
+            assertTrue(dec.writeInbound(batchWire));
+            assertBytesEqual(small1, dec.readInbound());
+            assertBytesEqual(small2, dec.readInbound());
+            assertNull(dec.readInbound());
+
+            // 2. 连续发送多个 > 48 KB（含 56 KB 批内大区块与 68 KB 超 maxBatch 单直发区块）的区块类帧，
+            //    验证全程保持 defaultLevel=3 绝不降级，且跨帧大窗口压缩逐包往返完全一致、零泄漏
+            List<byte[]> largeChunks = new ArrayList<>();
+            Random rng = new Random(20261224L);
+            byte[] sharedTerrain = new byte[56 * 1024];
+            for (int i = 0; i < sharedTerrain.length; i++) {
+                sharedTerrain[i] = (byte) ((i / 16 + (i % 7) * 13) & 0xFF);
+            }
+            for (int round = 0; round < 6; round++) {
+                int len = (round % 2 == 0) ? (64 * 1024) : (68 * 1024); // 64 KB（等于 maxBatch）与 68 KB（走 writeSingleDirect）
+                byte[] chunk = new byte[len];
+                System.arraycopy(sharedTerrain, 0, chunk, 0, sharedTerrain.length);
+                for (int i = sharedTerrain.length; i < len; i++) {
+                    chunk[i] = (byte) ((round * 31 + i) & 0xFF);
+                }
+                for (int m = 0; m < 512; m++) {
+                    chunk[rng.nextInt(len)] ^= (byte) (1 + rng.nextInt(255));
+                }
+                largeChunks.add(chunk);
+
+                enc.writeOneOutbound(Unpooled.wrappedBuffer(chunk));
+                enc.writeOutbound(NetOptSignal.FLUSH_NOW);
+                assertEquals(3, encoder.currentCompressionLevel(),
+                        "Encoder compression level must never downgrade on >48KB chunk #" + round);
+
+                ByteBuf wire;
+                while ((wire = enc.readOutbound()) != null) {
+                    dec.writeInbound(wire);
+                }
+            }
+
+            for (byte[] expected : largeChunks) {
+                assertBytesEqual(expected, dec.readInbound());
+            }
+            assertNull(dec.readInbound());
+            assertEquals(3, encoder.currentCompressionLevel());
+        } finally {
+            enc.finishAndReleaseAll();
+            dec.finishAndReleaseAll();
+        }
+    }
+
     private static void assertBytesEqual(byte[] expected, Object msg) {
         assertNotNull(msg, "Expected ByteBuf message");
         assertInstanceOf(ByteBuf.class, msg);

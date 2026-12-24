@@ -14,12 +14,21 @@ public record NegotiatePayload(
         int maxBatchBytes
 ) {
     public static NegotiatePayload createDefault(boolean zstdEnabled, int maxBatchBytes) {
+        return create(zstdEnabled, NetOptConstants.DEFAULT_WINDOW_LOG, maxBatchBytes);
+    }
+
+    public static NegotiatePayload create(boolean zstdEnabled, int windowLog, int maxBatchBytes) {
         byte caps = zstdEnabled ? NetOptConstants.CAP_ALL : NetOptConstants.CAP_BATCH_FRAME;
+        byte safeWindowLog = (byte) Math.max(
+                NetOptConstants.MIN_WINDOW_LOG,
+                Math.min(NetOptConstants.MAX_WINDOW_LOG, windowLog)
+        );
+        int safeMaxBatch = Math.max(1024, Math.min(NetOptConstants.DEFAULT_MAX_FRAME_BYTES, maxBatchBytes));
         return new NegotiatePayload(
                 NetOptConstants.PROTOCOL_VERSION,
                 caps,
-                NetOptConstants.DEFAULT_WINDOW_LOG,
-                maxBatchBytes
+                safeWindowLog,
+                safeMaxBatch
         );
     }
 
@@ -46,7 +55,7 @@ public record NegotiatePayload(
         byte caps = in.readByte();
         byte windowLog = in.readByte();
         int maxBatchBytes = VarIntCodec.read(in);
-        if (windowLog < 10 || windowLog > 24) {
+        if (windowLog < NetOptConstants.MIN_WINDOW_LOG || windowLog > NetOptConstants.MAX_WINDOW_LOG) {
             throw new IllegalArgumentException("Invalid windowLog: " + windowLog);
         }
         if (maxBatchBytes < 1024 || maxBatchBytes > NetOptConstants.DEFAULT_MAX_FRAME_BYTES) {

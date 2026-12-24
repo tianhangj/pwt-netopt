@@ -6,6 +6,9 @@
   "mixins": [
     "ConnectionMixin"
   ],
+  "server": [
+    "DedicatedServerMixin"
+  ],
   "injectors": {
     "defaultRequire": 1
   }

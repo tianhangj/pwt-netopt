@@ -50,7 +50,7 @@ pwt-netopt/
 
 | 端 | 核心职责 | 压缩与分帧行为 |
 |---|---|---|
-| **`fabric-server`** | 1. Per-Connection 无锁 MPSC 异步发包队列，降低主线程 MSPT 与 GC；<br>2. Tick 末合并写出，向 Velocity 提供天然 Tick 边界；<br>3. 慢连接背压保护与线程安全快照隔离。 | **后端模式（默认）**：模组直接强制无视原版压缩设置（等效 `-1`），内网零压缩批量写出。<br>**直连模式**：启用 `netopt-core` 协商、批帧与流式 Zstd。 |
+| **`fabric-server`** | 1. 默认 `FLUSH_CONSOLIDATION` 每 Tick Flush 合并（保留 `ASYNC_QUEUE` 供 Spark A/B 对照），降低 syscall 与主线程/事件循环开销；<br>2. 单 Tick `BroadcastSerializationCache` 广播包一次序列化零拷贝复用；<br>3. Tick 末合并写出，向 Velocity 提供天然 Tick 边界。 | **后端模式（默认）**：模组直接强制无视原版压缩设置（两端统一免压，等效 `-1`），内网零压缩批量写出。<br>**直连模式**：启用 `netopt-core` 协商、批帧与流式 Zstd。 |
 | **`velocity`** | 1. 全局 `REQUIRED` + 玩家级 `OPTIONAL`（配置文件 + LuckPerms `netopt.optional`）准入控制；<br>2. `CONFIGURATION` 阶段 1-RTT 探测与 Stop-and-Wait 协议切换；<br>3. 公网段微批合帧 + 流式 Zstd；<br>4. 内置零 PacketEvents 精简 SQLite 流量统计与 `/netopt` 管理指令。 | **公网段（Client ↔ Velocity）**：NetOpt 玩家走批帧 + 流式 Zstd；豁免玩家保持原版。<br>**内网段（Velocity ↔ Fabric）**：零压缩直连。 |
 | **`fabric-client`** | 1. 被动响应 `pwt_netopt:negotiate_v1`，未装模组服务端 100% 原版 Fallback；<br>2. 原生 Zstd 库异常时自动降级；<br>3. 透明解包批帧并递交原版 `PacketDecoder`（兼容 ViaVersion 26.1.2/26.2/26.3 及所有上层模组）。 | **S2C**：流式 Zstd 解压 + 批帧拆分。<br>**C2S**：单包零等待直通，仅 `>= 256 B` 单包压缩。 |
 
@@ -73,7 +73,7 @@ pwt-netopt/
 
 | 通道名 | 方向 | 载荷格式 | 作用 |
 |---|---|---|---|
-| `pwt_netopt:negotiate_v1` | S2C | `VarInt protoVer(1)` + `byte caps` + `byte windowLog(16)` + `VarInt maxBatchBytes(65536)` | 服务端/Velocity 通告协议能力 |
+| `pwt_netopt:negotiate_v1` | S2C | `VarInt protoVer(1)` + `byte caps` + `byte windowLog(20)` + `VarInt maxBatchBytes(65536)` | 服务端/Velocity 通告协议能力（窗口范围 `10..22`，默认 `20`） |
 | `pwt_netopt:ack_v1` | C2S | `VarInt protoVer(1)` + `byte acceptedCaps` | 客户端确认已安装模组并回报实际可用能力（若 `zstd-jni` 加载失败，清除 `CAP_ZSTD` 位） |
 | `pwt_netopt:switch_v1` | S2C | 空载荷（0 B） | 切换屏障：服务端发送此包后暂停下行，等待客户端就绪 |
 | `pwt_netopt:switch_ready_v1` | C2S | 空载荷（0 B） | 客户端确认已静默并即将切换；写出完成后立即原子替换本端 Pipeline |
@@ -119,8 +119,9 @@ pwt-netopt/
 1. **`ZstdStreamContext`（连接级原生上下文）**
    - 封装 `com.github.luben.zstd.ZstdCompressCtx` 与 `ZstdDecompressCtx`，直接通过 `compressDirectByteBuffer` / `decompressDirectByteBuffer` 操作 Netty Direct `ByteBuf`，避免中间 `byte[]` 堆拷贝。
    - **压缩参数**：
-     - 默认 `level = 1`，`windowLog = 16`（64 KB 滑动窗口）。100 名并发玩家全服原生上下文内存占用仅约 **12–16 MB**。
-     - **自适应低延迟降级**：当待压缩批缓冲或队列积压超过高水位时，动态切换至 `level = -1`（Zstd fast 模式）优先保低延迟；回落后恢复 `level = 1`。
+     - 默认 `level = 3`，`windowLog = 20`（1 MB 滑动窗口，可配置范围 `10..22`）。相较原默认 `windowLog = 16`（64 KB，装不下 2 个原始区块）与 `level = 1`，大窗口结合 `level = 3` 的匹配深度可实现跨区块字典复用，显著消除纯区块反胀并进一步压低混合下行流量，同时编码耗时仍明显快于 `libdeflate` 6。
+     - 窗口仅通过 `ctx.setWindowLog(windowLog)` 与 `dctx.setLongMax(windowLog)` 配置，不启用 LDM；切服重置窗口后显式重设参数；协商阶段将 `NegotiatePayload` 与配置快照固化，免疫 `/netopt reload` 期间的窗口不一致。
+     - **自适应低延迟降级**：当待压缩批缓冲或队列积压超过高水位（48 KB）时，动态切换至 `level = -1`（Zstd fast 模式）优先保低延迟；回落后恢复默认等级 `3`。
      - **免压阈值**：S2C 合并后总明文 `< 48 B` 时设 `flags = 0x00` 直接明文发出；C2S 仅单包 `>= 256 B` 时压缩。
    - 生命周期：在 `channelInactive` / `handlerRemoved` 中幂等 `close()` 释放原生内存。
 2. **`BatchAccumulator`（批帧拼装器）**
@@ -137,7 +138,24 @@ pwt-netopt/
 - 配置项 `server.mode = BEHIND_VELOCITY | STANDALONE`（默认 `BEHIND_VELOCITY`）。
 - 在 `BEHIND_VELOCITY` 模式下，Mixin 拦截压缩阈值配置与 `Connection.setupCompression`，直接跳过原版/Krypton 压缩层安装，无需手动修改各子服 `server.properties`。
 
-### 5.2 Per-Connection 无锁异步发包管线
+### 5.2 发送模式配置与默认每 Tick Flush 合并（`FLUSH_CONSOLIDATION`）
+- 配置项 `server.send-mode = FLUSH_CONSOLIDATION | ASYNC_QUEUE | VANILLA`（默认 `FLUSH_CONSOLIDATION`），`server.flush-consolidation-threshold = 256`。
+- **`FLUSH_CONSOLIDATION`（默认，零乱序风险）**：
+  - 仅在稳定 `PLAY` 阶段生效；`HANDSHAKING` / `STATUS` / `LOGIN` / `CONFIGURATION` 阶段与协议切换期间一律走原版直通。
+  - 严格保留原版 `Connection` 单一 EventLoop FIFO 写出路径，不绕过 `PacketEncoder`，不破坏 `packet.isTerminal()` 协议切换逻辑。
+  - 非 P0 普通包抑制单包 `flush`（仅 `write`），并在以下时机触发 `channel.flush()`：
+    1. `ServerTickEvents.END_SERVER_TICK` 统一遍历本 Tick 有待刷出数据的活跃连接执行一次 `flush`；
+    2. 遇到 P0 即时包（`KeepAlive`、`PongResponse`、`BlockChangedAck`、`PlayerPosition`、`ContainerSetSlot`、`Disconnect`、`Ping`）或 `packet.isTerminal()` 时立即 `flush`；
+    3. 单连接未刷包数达到 `flush-consolidation-threshold`（默认 `256`）或通道不可写时提前 `flush`。
+  - **Bundle 原子性保护**：追踪 `ClientboundBundleDelimiterPacket` 与 `ClientboundBundlePacket` 边界，`inBundle` 期间禁止中途因阈值/P0/Tick 末触发 `flush`，直到 Bundle 结束再统一刷出。
+  - 断线（`channelInactive`）或切出 `PLAY` 阶段（`setupOutboundProtocol`）时立即清理脏标记并刷出残留包，内置轻量诊断计数（总写出包数、总 flush 次数、平均 `packets / flush`）。
+
+### 5.3 广播包单 Tick 一次序列化缓存（`BroadcastSerializationCache`）
+- 配置项：`broadcast-cache-enabled = true`、`broadcast-cache-max-entries = 2048`、`broadcast-cache-max-bytes = 16777216`（16 MB 堆外缓存硬上限）。
+- **严格作用域**：仅在服务器主线程、稳定 `PLAY` 阶段、无未完成协议切换、`!packet.isTerminal()` 且命中纯不可变、无玩家私有上下文的广播包白名单（实体位移/速度/转头、单/多方块与方块事件、世界事件、移除实体、卸载区块、计分板/队伍、区块与光照包）时启用；严禁缓存含可变引用（`ItemStack`、`CompoundTag` 等）、第三方 `CustomPayload`、`Bundle` 包或终止包。
+- **零拷贝复用与零泄漏生命周期**：以 `IdentityHashMap<Packet<?>, CacheEntry>`（附带出站 `StreamCodec` 实例校验）为键，首次遇到广播包时编码至 Pooled Direct `ByteBuf` 存入缓存，同 Tick 后续玩家命中时取出 `retainedDuplicate()` 写出至 `HandlerNames.ENCODER` 下游（绕过重复编码，严格遵循 `FLUSH_CONSOLIDATION` 与 `channel.isWritable()` 顺序）；在 `END_SERVER_TICK` 与停服钩子的 `try/finally` 中全量 `release()` 并清空，杜绝跨 Tick 滞留与堆外内存泄漏。
+
+### 5.4 可选 Per-Connection 无锁异步发包管线（`ASYNC_QUEUE` 对照模式）
 - **队列选型**：每连接挂载一个 `MpscUnboundedArrayQueue<OutboundEntry>`（JCTools，`chunkSize = 1024`，软上限 `32,768`）。
 - **主线程零分配入队**：Mixin 拦截 `Connection.send(Packet<?>, ChannelFutureListener, boolean)`：
   - 主线程仅完成不可变性判断 + `queue.offer(entry)`，**不再创建 lambda / `ChannelPromise` / 逐包调用 `eventLoop.execute()`**。
@@ -149,7 +167,7 @@ pwt-netopt/
   - `drainAndFlush()` 直接在该连接绑定的 Netty EventLoop 线程中循环出队、调用原版 `PacketCodec` 序列化到 Pooled Direct `ByteBuf`、合并写出后一次性 `ctx.flush()`。
   - **优势**：1）单连接天然 FIFO 严格保序；2）`ByteBuf` 分配、写出、释放全部在同一 EventLoop 线程，最大化命中 Netty ThreadLocal 内存池，显著降低服务端 GC 压力；3）Tick 末一次性 TCP write 为 Velocity 侧提供天然的 Tick 边界信号。
 
-### 5.3 线程安全分级策略
+### 5.5 线程安全分级策略（`ASYNC_QUEUE` 模式）
 
 | 分级 | 包类型示例 | 处理方式 |
 |---|---|---|
@@ -158,7 +176,7 @@ pwt-netopt/
 | **C 类（第三方 `CustomPayload`）** | `CUSTOM:tiscm:network/v1` 等所有模组包 | 默认主线程预编码进 `ByteBuf` 后入队；支持配置文件将已验证不可变的通道加入白名单放行至 A 类。 |
 | **D 类（协议屏障）** | `StartConfiguration`、`FinishConfiguration`、`Disconnect`、`BundleDelimiterPacket` | 插入队列屏障标记，EventLoop 处理到屏障前强制完成前序 Drain，严禁越序。 |
 
-### 5.4 慢连接背压保护
+### 5.6 慢连接背压保护（`ASYNC_QUEUE` 模式）
 - 单连接队列积压 `> 16,384` 包或待发字节 `> 4 MB` 时，进入背压保护态：仅对该慢连接丢弃可恢复的低优包（`WORLD_FX` 粒子/音效、非玩家自身的低优先 `ENTITY_VELOCITY`），并记录告警指标，**绝不阻塞主线程**；达到硬上限（如 `65,536` 包或持续超限超时）时主动断开异常卡死连接保护全服 Direct Memory。
 
 ---

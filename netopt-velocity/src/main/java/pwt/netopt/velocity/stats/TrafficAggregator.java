@@ -9,19 +9,38 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongSupplier;
 
 /**
- * 线程安全、低竞争的内存流量聚合器，定时批量刷新至 {@link SqliteTrafficStorage}。
+ * 线程安全、低竞争的内存流量聚合器：
+ * <ul>
+ *   <li>小时级聚合批量刷新至 {@link SqliteTrafficStorage}；</li>
+ *   <li>内置服务器整体与玩家级的 {@link RollingTrafficWindow}，支持实时查询 {@code 1m / 5m / 1h} 流量消耗、包数、平均速率、峰值速率与压缩率。</li>
+ * </ul>
  */
 public final class TrafficAggregator {
+    public record LiveWindowSummary(
+            RollingTrafficWindow.WindowSnapshot m1,
+            RollingTrafficWindow.WindowSnapshot m5,
+            RollingTrafficWindow.WindowSnapshot h1
+    ) {}
+
     private final SqliteTrafficStorage storage;
     private final Logger logger;
+    private final LongSupplier clockSeconds;
     private final ConcurrentHashMap<TrafficKey, TrafficCounters> trafficMap = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<OnlineKey, OnlineCounters> onlineMap = new ConcurrentHashMap<>();
+    private final RollingTrafficWindow serverWindow = new RollingTrafficWindow();
+    private final ConcurrentHashMap<String, RollingTrafficWindow> playerWindows = new ConcurrentHashMap<>();
 
     public TrafficAggregator(SqliteTrafficStorage storage, Logger logger) {
+        this(storage, logger, () -> Instant.now().getEpochSecond());
+    }
+
+    public TrafficAggregator(SqliteTrafficStorage storage, Logger logger, LongSupplier clockSeconds) {
         this.storage = storage;
         this.logger = logger;
+        this.clockSeconds = clockSeconds;
     }
 
     public static long currentHourTs() {
@@ -29,36 +48,91 @@ public final class TrafficAggregator {
         return now - (now % 3600L);
     }
 
+    private long nowHourTs(long nowSec) {
+        return nowSec - Math.floorMod(nowSec, 3600L);
+    }
+
     public void recordS2c(String serverName, String playerUuid, String playerName,
                           String protocolMode, long rawBytes, long wireBytes, int packets, int frames) {
-        TrafficKey key = new TrafficKey(currentHourTs(), safe(serverName), playerUuid, protocolMode);
+        long nowSec = clockSeconds.getAsLong();
+        TrafficKey key = new TrafficKey(nowHourTs(nowSec), safe(serverName), playerUuid, protocolMode);
         TrafficCounters c = trafficMap.computeIfAbsent(key, k -> new TrafficCounters(playerName));
         c.playerName = playerName;
         if (rawBytes > 0) c.s2cRaw.add(rawBytes);
         if (wireBytes > 0) c.s2cWire.add(wireBytes);
         if (packets > 0) c.s2cPackets.add(packets);
         if (frames > 0) c.s2cFrames.add(frames);
+
+        serverWindow.recordS2c(nowSec, rawBytes, wireBytes, packets, frames);
+        if (playerUuid != null && !playerUuid.isBlank()) {
+            playerWindows.computeIfAbsent(playerUuid, k -> new RollingTrafficWindow())
+                    .recordS2c(nowSec, rawBytes, wireBytes, packets, frames);
+        }
     }
 
     public void recordC2s(String serverName, String playerUuid, String playerName,
                           String protocolMode, long rawBytes, long wireBytes, int packets) {
-        TrafficKey key = new TrafficKey(currentHourTs(), safe(serverName), playerUuid, protocolMode);
+        long nowSec = clockSeconds.getAsLong();
+        TrafficKey key = new TrafficKey(nowHourTs(nowSec), safe(serverName), playerUuid, protocolMode);
         TrafficCounters c = trafficMap.computeIfAbsent(key, k -> new TrafficCounters(playerName));
         c.playerName = playerName;
         if (rawBytes > 0) c.c2sRaw.add(rawBytes);
         if (wireBytes > 0) c.c2sWire.add(wireBytes);
         if (packets > 0) c.c2sPackets.add(packets);
+
+        serverWindow.recordC2s(nowSec, rawBytes, wireBytes, packets);
+        if (playerUuid != null && !playerUuid.isBlank()) {
+            playerWindows.computeIfAbsent(playerUuid, k -> new RollingTrafficWindow())
+                    .recordC2s(nowSec, rawBytes, wireBytes, packets);
+        }
     }
 
     public void recordOnlineSeconds(String serverName, String playerUuid, String playerName, long seconds) {
         if (seconds <= 0) return;
-        OnlineKey key = new OnlineKey(currentHourTs(), safe(serverName), playerUuid);
+        long nowSec = clockSeconds.getAsLong();
+        OnlineKey key = new OnlineKey(nowHourTs(nowSec), safe(serverName), playerUuid);
         OnlineCounters c = onlineMap.computeIfAbsent(key, k -> new OnlineCounters(playerName));
         c.playerName = playerName;
         c.activeSec.add(seconds);
     }
 
+    /**
+     * 获取服务器整体的实时 {@code 1m / 5m / 1h} 统计快照。
+     */
+    public LiveWindowSummary serverLiveSummary() {
+        long nowSec = clockSeconds.getAsLong();
+        return new LiveWindowSummary(
+                serverWindow.snapshot(RollingTrafficWindow.WINDOW_1M_SECONDS, nowSec),
+                serverWindow.snapshot(RollingTrafficWindow.WINDOW_5M_SECONDS, nowSec),
+                serverWindow.snapshot(RollingTrafficWindow.WINDOW_1H_SECONDS, nowSec)
+        );
+    }
+
+    /**
+     * 获取指定玩家（按 UUID）的实时 {@code 1m / 5m / 1h} 统计快照。
+     */
+    public LiveWindowSummary playerLiveSummary(String playerUuid) {
+        long nowSec = clockSeconds.getAsLong();
+        RollingTrafficWindow w = playerUuid != null ? playerWindows.get(playerUuid) : null;
+        if (w == null) {
+            return new LiveWindowSummary(
+                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_1M_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_5M_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_1H_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            );
+        }
+        return new LiveWindowSummary(
+                w.snapshot(RollingTrafficWindow.WINDOW_1M_SECONDS, nowSec),
+                w.snapshot(RollingTrafficWindow.WINDOW_5M_SECONDS, nowSec),
+                w.snapshot(RollingTrafficWindow.WINDOW_1H_SECONDS, nowSec)
+        );
+    }
+
     public void flushToDatabase() {
+        long nowSec = clockSeconds.getAsLong();
+        long curHour = nowHourTs(nowSec);
+        pruneStalePlayerWindows(nowSec);
+
         List<SqliteTrafficStorage.TrafficRow> trafficRows = new ArrayList<>();
         for (Map.Entry<TrafficKey, TrafficCounters> e : trafficMap.entrySet()) {
             TrafficKey k = e.getKey();
@@ -71,7 +145,7 @@ public final class TrafficAggregator {
             long c2sWire = c.c2sWire.sumThenReset();
             long c2sPkts = c.c2sPackets.sumThenReset();
             if (s2cRaw == 0 && s2cWire == 0 && s2cPkts == 0 && c2sRaw == 0 && c2sWire == 0 && c2sPkts == 0) {
-                if (k.hourTs() < currentHourTs()) {
+                if (k.hourTs() < curHour) {
                     trafficMap.remove(k, c);
                 }
                 continue;
@@ -88,7 +162,7 @@ public final class TrafficAggregator {
             OnlineCounters c = e.getValue();
             long sec = c.activeSec.sumThenReset();
             if (sec == 0) {
-                if (k.hourTs() < currentHourTs()) {
+                if (k.hourTs() < curHour) {
                     onlineMap.remove(k, c);
                 }
                 continue;
@@ -105,6 +179,16 @@ public final class TrafficAggregator {
             storage.batchUpsert(trafficRows, onlineRows);
         } catch (SQLException e) {
             logger.error("[pwt-netopt] 刷新流量统计到 SQLite 失败", e);
+        }
+    }
+
+    private void pruneStalePlayerWindows(long nowSec) {
+        long staleBefore = nowSec - RollingTrafficWindow.WINDOW_1H_SECONDS - 60L;
+        for (Map.Entry<String, RollingTrafficWindow> entry : playerWindows.entrySet()) {
+            long last = entry.getValue().lastRecordSec();
+            if (last != Long.MIN_VALUE && last < staleBefore) {
+                playerWindows.remove(entry.getKey(), entry.getValue());
+            }
         }
     }
 

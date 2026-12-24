@@ -4,12 +4,18 @@ import com.velocitypowered.api.proxy.Player;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerAdapter;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
+import pwt.netopt.core.codec.NetOptBatchZstdEncoder;
 import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.protocol.NetOptConstants;
+import pwt.netopt.core.protocol.VarIntCodec;
 import pwt.netopt.velocity.pipeline.NetOptPipelineSwitcher;
 import pwt.netopt.velocity.pipeline.NetOptSession;
 import pwt.netopt.velocity.stats.SqliteTrafficStorage;
@@ -20,10 +26,24 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class PipelineSwitcherTest {
+
+    private static Player fakePlayer(UUID uuid, String name) {
+        return (Player) Proxy.newProxyInstance(
+                Player.class.getClassLoader(),
+                new Class[]{Player.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getUniqueId" -> uuid;
+                    case "getUsername" -> name;
+                    default -> null;
+                }
+        );
+    }
 
     @Test
     void replacesFrameAndCompressionInsideCipherOutsideVia(@TempDir Path tempDir) throws Exception {
@@ -33,17 +53,7 @@ class PipelineSwitcherTest {
             TrafficAggregator agg = new TrafficAggregator(storage, logger);
             NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, true);
 
-            UUID uuid = UUID.randomUUID();
-            Player fakePlayer = (Player) Proxy.newProxyInstance(
-                    Player.class.getClassLoader(),
-                    new Class[]{Player.class},
-                    (proxy, method, args) -> switch (method.getName()) {
-                        case "getUniqueId" -> uuid;
-                        case "getUsername" -> "TestPlayer";
-                        default -> null;
-                    }
-            );
-            NetOptSession session = new NetOptSession(fakePlayer);
+            NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "TestPlayer"));
             session.setCurrentServerName("survival");
 
             EmbeddedChannel ch = new EmbeddedChannel();
@@ -89,17 +99,7 @@ class PipelineSwitcherTest {
             TrafficAggregator agg = new TrafficAggregator(storage, logger);
             NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, false);
 
-            UUID uuid = UUID.randomUUID();
-            Player fakePlayer = (Player) Proxy.newProxyInstance(
-                    Player.class.getClassLoader(),
-                    new Class[]{Player.class},
-                    (proxy, method, args) -> switch (method.getName()) {
-                        case "getUniqueId" -> uuid;
-                        case "getUsername" -> "CipherSplitPlayer";
-                        default -> null;
-                    }
-            );
-            NetOptSession session = new NetOptSession(fakePlayer);
+            NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "CipherSplitPlayer"));
             session.setCurrentServerName("survival");
 
             EmbeddedChannel ch = new EmbeddedChannel();
@@ -133,44 +133,211 @@ class PipelineSwitcherTest {
     }
 
     @Test
-    void vanillaProbeDoesNotMutateByteBufs(@TempDir Path tempDir) throws Exception {
+    void vanillaProbesMeasureS2cAndC2sRawVsWireAccurately(@TempDir Path tempDir) throws Exception {
         var logger = LoggerFactory.getLogger("test");
         try (SqliteTrafficStorage storage = new SqliteTrafficStorage(tempDir, logger)) {
             storage.init();
             TrafficAggregator agg = new TrafficAggregator(storage, logger);
             NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, false);
 
-            UUID uuid = UUID.randomUUID();
-            Player fakePlayer = (Player) Proxy.newProxyInstance(
-                    Player.class.getClassLoader(),
-                    new Class[]{Player.class},
-                    (proxy, method, args) -> switch (method.getName()) {
-                        case "getUniqueId" -> uuid;
-                        case "getUsername" -> "VanillaPlayer";
-                        default -> null;
-                    }
-            );
-            NetOptSession session = new NetOptSession(fakePlayer);
+            NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "VanillaPlayer"));
             session.setCurrentServerName("lobby");
 
+            // 模拟 Velocity 真实管线顺序：inbound(frame-decoder -> compression-decoder -> minecraft-decoder)
+            // 与 outbound(compression-encoder -> minecraft-encoder) 分离布置
             EmbeddedChannel ch = new EmbeddedChannel();
-            ch.pipeline().addLast("compression-decoder", new ChannelHandlerAdapter() {});
-            ch.pipeline().addLast("minecraft-decoder", new ChannelHandlerAdapter() {});
+            ch.pipeline().addLast("frame-decoder", new ChannelInboundHandlerAdapter() {});
+            ch.pipeline().addLast("compression-decoder", new ChannelInboundHandlerAdapter() {
+                @Override
+                public void channelRead(ChannelHandlerContext ctx, Object msg) {
+                    // 模拟把 100 B 压缩载荷解压为 400 B 原始载荷
+                    if (msg instanceof ByteBuf in) {
+                        in.release();
+                        ctx.fireChannelRead(Unpooled.wrappedBuffer(new byte[400]));
+                    }
+                }
+            });
+            ch.pipeline().addLast("minecraft-decoder", new ChannelInboundHandlerAdapter() {});
+            ch.pipeline().addLast("compression-encoder", new ChannelOutboundHandlerAdapter() {
+                @Override
+                public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                    // 模拟把 1000 B 原始包压缩并加帧长头为 250 B 线上字节
+                    if (msg instanceof ByteBuf in) {
+                        in.release();
+                        ctx.write(Unpooled.wrappedBuffer(new byte[250]), promise);
+                    } else {
+                        ctx.write(msg, promise);
+                    }
+                }
+            });
+            ch.pipeline().addLast("minecraft-encoder", new ChannelOutboundHandlerAdapter() {});
 
             switcher.injectVanillaProbes(ch, session);
             ch.runPendingTasks();
 
             assertTrue(session.isProbeAttached());
-            assertTrue(ch.pipeline().names().contains(NetOptPipelineSwitcher.VANILLA_WIRE_PROBE));
-            assertTrue(ch.pipeline().names().contains(NetOptPipelineSwitcher.VANILLA_RAW_PROBE));
+            List<String> names = ch.pipeline().names();
+            assertTrue(names.indexOf(NetOptPipelineSwitcher.VANILLA_S2C_WIRE_PROBE)
+                    < names.indexOf("compression-encoder"));
+            assertTrue(names.indexOf("compression-encoder")
+                    < names.indexOf(NetOptPipelineSwitcher.VANILLA_S2C_RAW_PROBE));
+            assertTrue(names.indexOf(NetOptPipelineSwitcher.VANILLA_C2S_WIRE_PROBE)
+                    < names.indexOf("compression-decoder"));
+            assertTrue(names.indexOf("compression-decoder")
+                    < names.indexOf(NetOptPipelineSwitcher.VANILLA_C2S_RAW_PROBE));
 
-            ByteBuf sample = Unpooled.wrappedBuffer(new byte[]{1, 2, 3, 4, 5});
-            ch.writeOutbound(sample);
-            ByteBuf out = ch.readOutbound();
-            assertEquals(5, out.readableBytes());
-            out.release();
+            // 发送 4 个 S2C 包（每个 1000 B 原始 -> 250 B 线上）
+            for (int i = 0; i < 4; i++) {
+                ch.writeOutbound(Unpooled.wrappedBuffer(new byte[1000]));
+                ByteBuf out = ch.readOutbound();
+                assertNotNull(out);
+                assertEquals(250, out.readableBytes());
+                out.release();
+            }
+
+            // 接收 2 个 C2S 包（每个 100 B 压缩帧体，含 1 B VarInt 长度 = 101 B 线上 -> 400 B 原始）
+            for (int i = 0; i < 2; i++) {
+                ch.writeInbound(Unpooled.wrappedBuffer(new byte[100]));
+                ByteBuf in = ch.readInbound();
+                assertNotNull(in);
+                assertEquals(400, in.readableBytes());
+                in.release();
+            }
+
+            agg.flushToDatabase();
+            List<SqliteTrafficStorage.ModeSummaryRow> rows = storage.queryModeComparison("lobby", 0);
+            assertEquals(1, rows.size());
+            SqliteTrafficStorage.ModeSummaryRow row = rows.getFirst();
+            assertEquals("VANILLA", row.protocolMode());
+            assertEquals(4000, row.s2cRaw());
+            assertEquals(1000, row.s2cWire());
+            assertEquals(4, row.s2cPackets());
+            assertEquals(4, row.s2cFrames());
+            assertEquals(75.0, row.s2cSavePct(), 0.01);
+
+            long expectedC2sWire = 2L * (VarIntCodec.encodedSize(100) + 100);
+            assertEquals(800, row.c2sRaw());
+            assertEquals(expectedC2sWire, row.c2sWire());
+            assertEquals(2, row.c2sPackets());
 
             ch.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void backendTickFlushMountsBeforeHandlerAndFlushesImmediately(@TempDir Path tempDir) throws Exception {
+        var logger = LoggerFactory.getLogger("test");
+        try (SqliteTrafficStorage storage = new SqliteTrafficStorage(tempDir, logger)) {
+            storage.init();
+            TrafficAggregator agg = new TrafficAggregator(storage, logger);
+            NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, false);
+
+            for (boolean flushOnChannelFlush : new boolean[]{false, true}) {
+                EmbeddedChannel client = new EmbeddedChannel();
+                client.freezeTime();
+                EmbeddedChannel backend = new EmbeddedChannel();
+                backend.freezeTime();
+
+                NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "FlushPlayer"));
+                NetOptBatchZstdEncoder encoder = new NetOptBatchZstdEncoder(
+                        NetOptCodecConfig.defaultS2c(true, true).withFlushOnChannelFlush(flushOnChannelFlush));
+                client.pipeline().addLast(NetOptConstants.HANDLER_FRAME_ENCODER, encoder);
+                session.setActiveEncoder(encoder);
+                session.forceState(NetOptSession.State.ACTIVE);
+
+                // 模拟 Velocity MinecraftConnection：消费 channelReadComplete 后不继续向后传播
+                AtomicInteger handlerReadCompletes = new AtomicInteger();
+                backend.pipeline().addLast("handler", new ChannelInboundHandlerAdapter() {
+                    @Override
+                    public void channelReadComplete(ChannelHandlerContext ctx) {
+                        handlerReadCompletes.incrementAndGet();
+                        client.flush();
+                        // 刻意不调用 super.channelReadComplete(ctx)，还原 Velocity 真实行为
+                    }
+                });
+
+                switcher.attachBackendTickFlush(backend, session);
+                backend.runPendingTasks();
+
+                List<String> names = backend.pipeline().names();
+                assertTrue(names.indexOf(NetOptPipelineSwitcher.BACKEND_TICK_FLUSH) < names.indexOf("handler"),
+                        "Tick flush listener must be placed before Velocity handler: " + names);
+
+                client.write(Unpooled.wrappedBuffer(new byte[10]));
+                backend.pipeline().fireChannelReadComplete();
+                client.runPendingTasks();
+
+                assertEquals(1, handlerReadCompletes.get(), "Velocity handler must still receive channelReadComplete");
+                assertEquals(0, encoder.bufferedPackets(),
+                        "10B sample must flush immediately on readComplete even when flushOnChannelFlush=" + flushOnChannelFlush);
+                assertEquals(1, client.outboundMessages().size());
+
+                backend.finishAndReleaseAll();
+                client.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @Test
+    void switchFailureTerminatesSessionAndDoesNotInvokeOnSuccess(@TempDir Path tempDir) throws Exception {
+        var logger = LoggerFactory.getLogger("test");
+        try (SqliteTrafficStorage storage = new SqliteTrafficStorage(tempDir, logger)) {
+            storage.init();
+            TrafficAggregator agg = new TrafficAggregator(storage, logger);
+            NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, false);
+
+            NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "BrokenSwitchPlayer"));
+            EmbeddedChannel ch = new EmbeddedChannel();
+            // 预先关闭 Channel 模拟切换前连接失效
+            ch.close();
+
+            AtomicBoolean successCalled = new AtomicBoolean(false);
+            AtomicReference<Throwable> failureRef = new AtomicReference<>();
+            switcher.switchToNetOpt(
+                    ch,
+                    session,
+                    NetOptCodecConfig.defaultS2c(true, true),
+                    () -> successCalled.set(true),
+                    failureRef::set
+            );
+            ch.runPendingTasks();
+
+            assertFalse(successCalled.get(), "onSuccess must not run when switch fails");
+            assertNotNull(failureRef.get(), "onFailure must be invoked");
+            assertEquals(NetOptSession.State.DISCONNECTED, session.state());
+            assertFalse(ch.isOpen());
+        }
+    }
+
+    @Test
+    void midSwitchExceptionClosesChannelAndReportsFailure(@TempDir Path tempDir) throws Exception {
+        var logger = LoggerFactory.getLogger("test");
+        try (SqliteTrafficStorage storage = new SqliteTrafficStorage(tempDir, logger)) {
+            storage.init();
+            TrafficAggregator agg = new TrafficAggregator(storage, logger);
+            NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, false);
+
+            NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "PartialSwitchPlayer"));
+            EmbeddedChannel ch = new EmbeddedChannel();
+            // 预先放入同名编码器，制造安装 decoder 后安装 encoder 时的 IllegalArgumentException (Duplicate handler name)
+            ch.pipeline().addLast("frame-decoder", new ChannelHandlerAdapter() {});
+            ch.pipeline().addLast(NetOptConstants.HANDLER_FRAME_ENCODER, new ChannelHandlerAdapter() {});
+
+            AtomicBoolean successCalled = new AtomicBoolean(false);
+            AtomicReference<Throwable> failureRef = new AtomicReference<>();
+            switcher.switchToNetOpt(
+                    ch,
+                    session,
+                    NetOptCodecConfig.defaultS2c(true, true),
+                    () -> successCalled.set(true),
+                    failureRef::set
+            );
+            ch.runPendingTasks();
+
+            assertFalse(successCalled.get(), "onSuccess must not run after partial switch failure");
+            assertNotNull(failureRef.get(), "onFailure must receive the mid-switch exception");
+            assertEquals(NetOptSession.State.DISCONNECTED, session.state());
+            assertFalse(ch.isOpen(), "Channel must be closed after partial switch failure");
         }
     }
 }

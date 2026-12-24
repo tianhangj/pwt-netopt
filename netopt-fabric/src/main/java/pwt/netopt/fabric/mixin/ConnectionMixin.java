@@ -1,12 +1,17 @@
 package pwt.netopt.fabric.mixin;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.util.ReferenceCountUtil;
 import net.minecraft.network.Connection;
+import net.minecraft.network.ConnectionProtocol;
+import net.minecraft.network.HandlerNames;
 import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.login.ClientboundLoginCompressionPacket;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -18,13 +23,19 @@ import pwt.netopt.fabric.NetOptFabricMod;
 import pwt.netopt.fabric.config.NetOptFabricConfig;
 import pwt.netopt.fabric.network.ConnectionDuck;
 import pwt.netopt.fabric.server.AsyncSendQueue;
+import pwt.netopt.fabric.server.FlushConsolidator;
+
+import java.nio.channels.ClosedChannelException;
+import java.util.Queue;
+import java.util.function.Consumer;
 
 /**
  * 极简 {@link Connection} Mixin（兼容 26.1.2 / 26.2 / 26.3）：
  * <ul>
  *   <li>客户端侧仅提供 {@code getChannel()} 访问（无侵入，零行为修改直至收到 {@code switch_v1}）；</li>
- *   <li>服务端 {@code BEHIND_VELOCITY} 模式拦截 {@code setupCompression} 强制免压（等效 -1）；</li>
- *   <li>服务端出站挂载 Per-Connection 无锁 {@link AsyncSendQueue}，消除主线程发包阻塞与 GC 压力。</li>
+ *   <li>服务端 {@code BEHIND_VELOCITY} 模式统一抑制压缩通告与本地压缩安装，保持双端一致免压；</li>
+ *   <li>服务端仅在稳定 {@code PLAY} 阶段按 {@code send-mode} 启用 {@link FlushConsolidator}（默认，零乱序）
+ *       或 {@link AsyncSendQueue}（对照），并集成单 Tick {@code BroadcastSerializationCache}。</li>
  * </ul>
  */
 @Mixin(Connection.class)
@@ -37,7 +48,20 @@ public abstract class ConnectionMixin implements ConnectionDuck {
     private PacketFlow receiving;
 
     @Shadow
+    private int sentPackets;
+
+    @Shadow
     public abstract boolean isMemoryConnection();
+
+    @Shadow
+    public abstract boolean isConnected();
+
+    @Shadow
+    @Final
+    private Queue<Consumer<Connection>> pendingActions;
+
+    @Shadow
+    protected abstract void flushQueue();
 
     @Shadow
     protected abstract void doSendPacket(Packet<?> packet, ChannelFutureListener listener, boolean flush);
@@ -46,13 +70,19 @@ public abstract class ConnectionMixin implements ConnectionDuck {
     private volatile ProtocolInfo<?> netopt$outboundProtocol;
 
     @Unique
+    private volatile boolean netopt$playOutbound;
+
+    @Unique
+    private volatile boolean netopt$protocolSwitching;
+
+    @Unique
     private volatile AsyncSendQueue netopt$asyncQueue;
 
     @Unique
-    private volatile boolean netopt$active;
+    private volatile FlushConsolidator netopt$flushConsolidator;
 
     @Unique
-    private volatile boolean netopt$bypassQueue;
+    private volatile boolean netopt$active;
 
     @Override
     public Channel netopt$getChannel() {
@@ -66,12 +96,8 @@ public abstract class ConnectionMixin implements ConnectionDuck {
 
     @Override
     public void netopt$directDoSendPacket(Packet<?> packet, ChannelFutureListener listener, boolean flush) {
-        this.netopt$bypassQueue = true;
-        try {
-            this.doSendPacket(packet, listener, flush);
-        } finally {
-            this.netopt$bypassQueue = false;
-        }
+        // 原版 doSendPacket 直接向 Netty Channel 写出，不会重入 Connection.send(...)，严禁引入跨线程共享旁路位
+        this.doSendPacket(packet, listener, flush);
     }
 
     @Override
@@ -97,6 +123,26 @@ public abstract class ConnectionMixin implements ConnectionDuck {
     }
 
     @Override
+    public FlushConsolidator netopt$getOrCreateFlushConsolidator() {
+        FlushConsolidator fc = this.netopt$flushConsolidator;
+        if (fc == null) {
+            synchronized (this) {
+                fc = this.netopt$flushConsolidator;
+                if (fc == null) {
+                    fc = new FlushConsolidator(this, NetOptFabricMod.getConfig());
+                    this.netopt$flushConsolidator = fc;
+                }
+            }
+        }
+        return fc;
+    }
+
+    @Override
+    public FlushConsolidator netopt$getFlushConsolidator() {
+        return this.netopt$flushConsolidator;
+    }
+
+    @Override
     public void netopt$markNetOptActive() {
         this.netopt$active = true;
     }
@@ -107,20 +153,34 @@ public abstract class ConnectionMixin implements ConnectionDuck {
     }
 
     @Inject(method = "setupOutboundProtocol", at = @At("HEAD"))
-    private void netopt$captureOutboundProtocol(ProtocolInfo<?> protocolInfo, CallbackInfo ci) {
+    private void netopt$beforeOutboundProtocolChange(ProtocolInfo<?> protocolInfo, CallbackInfo ci) {
+        // 切换出站协议前先退出 PLAY 优化入口，清理待刷标记并确保旧阶段无残留未刷包
+        this.netopt$playOutbound = false;
+        this.netopt$protocolSwitching = true;
+        this.netopt$outboundProtocol = protocolInfo;
+        FlushConsolidator fc = this.netopt$flushConsolidator;
+        if (fc != null) {
+            fc.flushBeforeProtocolSwitch(this.channel);
+        }
         AsyncSendQueue q = this.netopt$asyncQueue;
         if (q != null) {
-            q.enqueueProtocolFence();
+            q.drainBeforeProtocolSwitch(this.channel);
         }
+    }
+
+    @Inject(method = "setupOutboundProtocol", at = @At("RETURN"))
+    private void netopt$afterOutboundProtocolChange(ProtocolInfo<?> protocolInfo, CallbackInfo ci) {
         this.netopt$outboundProtocol = protocolInfo;
+        this.netopt$protocolSwitching = false;
+        this.netopt$playOutbound = protocolInfo != null && protocolInfo.id() == ConnectionProtocol.PLAY;
     }
 
     @Inject(method = "setupCompression", at = @At("HEAD"), cancellable = true)
     private void netopt$disableCompressionBehindVelocity(int threshold, boolean validateDecompressed, CallbackInfo ci) {
-        // 仅服务端接收端为 SERVERBOUND 时应用 BEHIND_VELOCITY 强制免压
-        if (this.receiving == PacketFlow.SERVERBOUND && !this.isMemoryConnection()) {
+        // 仅在启用 BEHIND_VELOCITY 且关闭后端压缩时忽略非负压缩阈值安装，与 ClientboundLoginCompressionPacket 拦截保持双端一致
+        if (threshold >= 0 && this.receiving == PacketFlow.SERVERBOUND && !this.isMemoryConnection()) {
             NetOptFabricConfig cfg = NetOptFabricMod.getConfig();
-            if (cfg != null && cfg.isBehindVelocity()) {
+            if (cfg != null && cfg.isBehindVelocity() && cfg.disableBackendCompression()) {
                 ci.cancel();
             }
         }
@@ -131,25 +191,161 @@ public abstract class ConnectionMixin implements ConnectionDuck {
             at = @At("HEAD"),
             cancellable = true
     )
-    private void netopt$enqueueAsyncSend(Packet<?> packet, ChannelFutureListener listener, boolean flush, CallbackInfo ci) {
-        if (this.netopt$bypassQueue || this.receiving != PacketFlow.SERVERBOUND || this.isMemoryConnection()) {
+    private void netopt$interceptServerSend(Packet<?> packet, ChannelFutureListener listener, boolean flush, CallbackInfo ci) {
+        if (this.receiving != PacketFlow.SERVERBOUND || this.isMemoryConnection()) {
             return;
         }
         NetOptFabricConfig cfg = NetOptFabricMod.getConfig();
-        if (cfg == null || !cfg.asyncSendEnabled()) {
+        if (cfg == null) {
             return;
         }
+        // P0-3：BEHIND_VELOCITY 免压模式下同时拦截压缩通告包，确保 Velocity 与后端双端均不启用压缩
+        if (packet instanceof ClientboundLoginCompressionPacket
+                && cfg.isBehindVelocity()
+                && cfg.disableBackendCompression()) {
+            ci.cancel();
+            return;
+        }
+
+        // 1. ASYNC_QUEUE 模式（或旧队列仍有残留包）：保持单一保序入口
+        AsyncSendQueue existingQueue = this.netopt$asyncQueue;
+        boolean hasPendingAsync = existingQueue != null && !existingQueue.isEmpty();
+        if (hasPendingAsync || (cfg.sendMode() == NetOptFabricConfig.SendMode.ASYNC_QUEUE && this.netopt$playOutbound)) {
+            Channel ch = this.channel;
+            if (!this.isConnected() || ch == null || !ch.isActive()) {
+                return;
+            }
+            if (!this.pendingActions.isEmpty()) {
+                this.flushQueue();
+            }
+            AsyncSendQueue queue = existingQueue != null ? existingQueue : netopt$getOrCreateAsyncQueue();
+            if (queue.enqueue(packet, listener, flush)) {
+                if (packet.isTerminal()) {
+                    this.netopt$playOutbound = false;
+                }
+                ci.cancel();
+            }
+            return;
+        }
+
+        // 2. 非稳定 PLAY 阶段（HANDSHAKING / STATUS / LOGIN / CONFIGURATION）或协议切换中一律走原版直通
+        if (!this.netopt$playOutbound || this.netopt$protocolSwitching) {
+            return;
+        }
+
         Channel ch = this.channel;
-        if (ch == null || !ch.isActive()) {
+        if (!this.isConnected() || ch == null || !ch.isActive()) {
             return;
         }
-        if (netopt$getOrCreateAsyncQueue().enqueue(packet, listener, flush)) {
+
+        boolean useConsolidation = cfg.sendMode() == NetOptFabricConfig.SendMode.FLUSH_CONSOLIDATION;
+        boolean tryBroadcastCache = cfg.broadcastCacheEnabled() && !packet.isTerminal();
+        if (!useConsolidation && !tryBroadcastCache) {
+            return;
+        }
+
+        if (!this.pendingActions.isEmpty()) {
+            this.flushQueue();
+        }
+
+        // 3. 广播包单 Tick 一次序列化缓存（仅主线程 + PLAY + 无未完成协议切换 + 严格白名单）
+        if (tryBroadcastCache) {
+            ByteBuf cachedDup = NetOptFabricMod.getBroadcastCache()
+                    .getOrEncode(packet, ch.alloc(), this.netopt$outboundProtocol);
+            if (cachedDup != null) {
+                if (useConsolidation) {
+                    FlushConsolidator consolidator = netopt$getOrCreateFlushConsolidator();
+                    if (consolidator.sendPreEncoded(ch, cachedDup, listener)) {
+                        this.sentPackets++;
+                        ci.cancel();
+                        return;
+                    }
+                } else {
+                    netopt$writePreEncodedVanilla(ch, cachedDup, listener, flush);
+                    this.sentPackets++;
+                    ci.cancel();
+                    return;
+                }
+            }
+        }
+
+        // 4. FLUSH_CONSOLIDATION 模式：保留原版单一 EventLoop FIFO 路径，不绕过 PacketEncoder
+        if (useConsolidation) {
+            FlushConsolidator consolidator = netopt$getOrCreateFlushConsolidator();
+            if (packet.isTerminal()) {
+                this.netopt$playOutbound = false;
+            }
+            if (consolidator.sendPacket(ch, packet, listener, flush)) {
+                this.sentPackets++;
+                ci.cancel();
+            }
+        }
+    }
+
+    @Unique
+    private static void netopt$writePreEncodedVanilla(Channel channel,
+                                                      ByteBuf preEncoded,
+                                                      ChannelFutureListener listener,
+                                                      boolean flush) {
+        Runnable task = () -> {
+            if (!channel.isActive()) {
+                ReferenceCountUtil.release(preEncoded);
+                if (listener != null) {
+                    try {
+                        listener.operationComplete(channel.newFailedFuture(new ClosedChannelException()));
+                    } catch (Exception ignored) {
+                    }
+                }
+                return;
+            }
+            ChannelHandlerContext encoderCtx = channel.pipeline().context(HandlerNames.ENCODER);
+            if (encoderCtx == null || encoderCtx.isRemoved()) {
+                ReferenceCountUtil.release(preEncoded);
+                return;
+            }
+            if (listener != null) {
+                var future = flush ? encoderCtx.writeAndFlush(preEncoded) : encoderCtx.write(preEncoded);
+                future.addListener(listener);
+            } else if (flush) {
+                encoderCtx.writeAndFlush(preEncoded, encoderCtx.voidPromise());
+            } else {
+                encoderCtx.write(preEncoded, encoderCtx.voidPromise());
+            }
+        };
+        if (channel.eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            try {
+                channel.eventLoop().execute(task);
+            } catch (Throwable t) {
+                ReferenceCountUtil.release(preEncoded);
+                throw t;
+            }
+        }
+    }
+
+    @Inject(method = "flushChannel", at = @At("HEAD"), cancellable = true)
+    private void netopt$flushOnFlushChannel(CallbackInfo ci) {
+        AsyncSendQueue q = this.netopt$asyncQueue;
+        if (q != null && !q.isEmpty()) {
+            q.signalTickFlush();
+        }
+        FlushConsolidator fc = this.netopt$flushConsolidator;
+        if (fc != null && this.netopt$playOutbound && this.isConnected()) {
+            fc.requestExplicitFlush(this.channel);
             ci.cancel();
         }
     }
 
     @Inject(method = "channelInactive", at = @At("HEAD"))
-    private void netopt$cleanupQueue(ChannelHandlerContext ctx, CallbackInfo ci) {
+    private void netopt$cleanupOnInactive(ChannelHandlerContext ctx, CallbackInfo ci) {
+        this.netopt$playOutbound = false;
+        this.netopt$protocolSwitching = false;
+        FlushConsolidator fc = this.netopt$flushConsolidator;
+        if (fc != null) {
+            this.netopt$flushConsolidator = null;
+            fc.close();
+        }
         AsyncSendQueue q = this.netopt$asyncQueue;
         if (q != null) {
             this.netopt$asyncQueue = null;

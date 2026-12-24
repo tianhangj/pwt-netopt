@@ -3,6 +3,7 @@ package pwt.netopt.velocity.pipeline;
 import com.velocitypowered.api.proxy.Player;
 import io.netty.channel.Channel;
 import pwt.netopt.core.codec.NetOptBatchZstdEncoder;
+import pwt.netopt.core.codec.NetOptCodecConfig;
 
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -27,17 +28,28 @@ public final class NetOptSession {
         DISCONNECTED
     }
 
+    /**
+     * 握手开始时固化的不可变协商快照，确保 reload 等运行时配置变更不会导致双端参数不一致。
+     */
+    public record NegotiationSnapshot(
+            NetOptCodecConfig codecConfig,
+            byte announcedCaps,
+            byte announcedWindowLog,
+            int announcedMaxBatchBytes
+    ) {}
+
     private final Player player;
     private final UUID uuid;
     private final String username;
     private final AtomicReference<State> state = new AtomicReference<>(State.NEW);
     private volatile String currentServerName = "unknown";
     private volatile byte acceptedCaps;
+    private volatile NegotiationSnapshot negotiationSnapshot;
     private volatile NetOptBatchZstdEncoder activeEncoder;
     private volatile Channel clientChannel;
     private volatile Channel backendChannel;
     private volatile CompletableFuture<Void> negotiationFuture;
-    private volatile ScheduledFuture<?> timeoutTask;
+    private volatile Runnable timeoutCanceller;
     private volatile boolean probeAttached;
 
     public NetOptSession(Player player) {
@@ -92,6 +104,14 @@ public final class NetOptSession {
         this.acceptedCaps = acceptedCaps;
     }
 
+    public NegotiationSnapshot negotiationSnapshot() {
+        return negotiationSnapshot;
+    }
+
+    public void setNegotiationSnapshot(NegotiationSnapshot negotiationSnapshot) {
+        this.negotiationSnapshot = negotiationSnapshot;
+    }
+
     public NetOptBatchZstdEncoder activeEncoder() {
         return activeEncoder;
     }
@@ -129,18 +149,28 @@ public final class NetOptSession {
     }
 
     public void setTimeoutTask(ScheduledFuture<?> timeoutTask) {
-        ScheduledFuture<?> prev = this.timeoutTask;
-        this.timeoutTask = timeoutTask;
+        setTimeoutCanceller(timeoutTask != null ? () -> timeoutTask.cancel(false) : null);
+    }
+
+    public void setTimeoutCanceller(Runnable canceller) {
+        Runnable prev = this.timeoutCanceller;
+        this.timeoutCanceller = canceller;
         if (prev != null) {
-            prev.cancel(false);
+            try {
+                prev.run();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
     public void cancelTimeout() {
-        ScheduledFuture<?> prev = this.timeoutTask;
-        this.timeoutTask = null;
+        Runnable prev = this.timeoutCanceller;
+        this.timeoutCanceller = null;
         if (prev != null) {
-            prev.cancel(false);
+            try {
+                prev.run();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -156,6 +186,7 @@ public final class NetOptSession {
     public void close() {
         state.set(State.DISCONNECTED);
         completeNegotiation();
+        this.negotiationSnapshot = null;
         this.activeEncoder = null;
         this.backendChannel = null;
         this.clientChannel = null;

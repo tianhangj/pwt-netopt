@@ -7,6 +7,7 @@ val loaderVersion = property("loader_version") as String
 val fabricApiVersion = property("fabric_api_version") as String
 val zstdJniVersion = property("zstd_jni_version") as String
 val jctoolsVersion = property("jctools_version") as String
+val junitBomVersion = property("junit_bom_version") as String
 
 base {
     archivesName.set("pwt-netopt-fabric")
@@ -34,6 +35,10 @@ dependencies {
 
     implementation("org.jctools:jctools-core:$jctoolsVersion")
     include("org.jctools:jctools-core:$jctoolsVersion")
+
+    testImplementation(platform("org.junit:junit-bom:$junitBomVersion"))
+    testImplementation("org.junit.jupiter:junit-jupiter")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 tasks {
@@ -57,6 +62,13 @@ tasks {
     withType<JavaCompile>().configureEach {
         options.encoding = "UTF-8"
         options.release.set(25)
+    }
+
+    test {
+        useJUnitPlatform()
+        systemProperty("io.netty.leakDetection.level", "PARANOID")
+        systemProperty("io.netty.leakDetection.targetRecords", "32")
+        jvmArgs("--enable-native-access=ALL-UNNAMED")
     }
 
     val copyJarToRootLibs = register<Copy>("copyJarToRootLibs") {

@@ -20,15 +20,33 @@ public final class NetOptFabricConfig {
         STANDALONE
     }
 
+    public enum SendMode {
+        FLUSH_CONSOLIDATION,
+        ASYNC_QUEUE,
+        VANILLA
+    }
+
+    public static final int DEFAULT_FLUSH_CONSOLIDATION_THRESHOLD = 256;
+    public static final int DEFAULT_BROADCAST_CACHE_MAX_ENTRIES = 2048;
+    public static final int DEFAULT_BROADCAST_CACHE_MAX_BYTES = 16 * 1024 * 1024; // 16 MB
+
     private static final String DEFAULT_TOML = """
             # pwt-netopt Fabric 双端配置
             debug-pipeline = false
 
             [server]
-            # BEHIND_VELOCITY（默认）：强制无视原版压缩阈值（等效 -1），内网零压缩批量写出
+            # BEHIND_VELOCITY（默认）：默认关闭后端内网压缩协商（两端统一免压，等效 -1）
             # STANDALONE：无 Velocity 直连模式，启用 netopt-core 协商、微批合帧与流式 Zstd
             mode = "BEHIND_VELOCITY"
-            async-send-enabled = true
+            disable-backend-compression = true
+            # 发送模式: FLUSH_CONSOLIDATION（默认，每 Tick 合并 Flush，零乱序风险）| ASYNC_QUEUE（MPSC 异步队列对照）| VANILLA（原版直通）
+            send-mode = "FLUSH_CONSOLIDATION"
+            flush-consolidation-threshold = 256
+            # 广播包单 Tick 一次序列化缓存（零拷贝复用 Pooled Direct ByteBuf，Tick 末全量释放）
+            broadcast-cache-enabled = true
+            broadcast-cache-max-entries = 2048
+            broadcast-cache-max-bytes = 16777216
+            # 以下队列参数仅在 send-mode = "ASYNC_QUEUE" 时生效
             queue-soft-limit = 16384
             queue-hard-limit = 65536
             queue-flush-threshold = 256
@@ -38,22 +56,28 @@ public final class NetOptFabricConfig {
             # STANDALONE 模式下是否强制要求客户端安装模组
             standalone-required = false
             standalone-handshake-timeout-ms = 3000
+            # 当任意一端缺少 Zstd 时是否仍允许退化为 batch-only（默认 false：保留原版 zlib 压缩防止带宽膨胀）
+            allow-batch-only-fallback = false
 
             [compression]
             enabled = true
-            window-log = 16
-            level = 1
-            fast-level = -1
+            window-log = 20
+            level = 3
             s2c-compress-threshold = 48
             c2s-compress-threshold = 256
             flush-threshold-bytes = 16384
             max-batch-bytes = 65536
-            flush-interval-ms = 8
+            flush-interval-ms = 15
             """;
 
     private volatile boolean debugPipeline;
     private volatile ServerMode serverMode = ServerMode.BEHIND_VELOCITY;
-    private volatile boolean asyncSendEnabled = true;
+    private volatile boolean disableBackendCompression = true;
+    private volatile SendMode sendMode = SendMode.FLUSH_CONSOLIDATION;
+    private volatile int flushConsolidationThreshold = DEFAULT_FLUSH_CONSOLIDATION_THRESHOLD;
+    private volatile boolean broadcastCacheEnabled = true;
+    private volatile int broadcastCacheMaxEntries = DEFAULT_BROADCAST_CACHE_MAX_ENTRIES;
+    private volatile int broadcastCacheMaxBytes = DEFAULT_BROADCAST_CACHE_MAX_BYTES;
     private volatile int queueSoftLimit = 16384;
     private volatile int queueHardLimit = 65536;
     private volatile int queueFlushThreshold = 256;
@@ -61,6 +85,7 @@ public final class NetOptFabricConfig {
     private volatile Set<String> immutableCustomPayloads = Set.of();
     private volatile boolean standaloneRequired = false;
     private volatile int standaloneHandshakeTimeoutMs = 3000;
+    private volatile boolean allowBatchOnlyFallback = false;
     private volatile NetOptCodecConfig codecConfig = NetOptCodecConfig.defaultS2c(true, true);
 
     private final Path configPath;
@@ -75,7 +100,31 @@ public final class NetOptFabricConfig {
 
         String modeRaw = toml.getString("server.mode", "BEHIND_VELOCITY").toUpperCase(Locale.ROOT);
         this.serverMode = "STANDALONE".equals(modeRaw) ? ServerMode.STANDALONE : ServerMode.BEHIND_VELOCITY;
-        this.asyncSendEnabled = toml.getBoolean("server.async-send-enabled", true);
+        this.disableBackendCompression = toml.getBoolean("server.disable-backend-compression", true);
+
+        String sendModeRaw = toml.getString("server.send-mode", "FLUSH_CONSOLIDATION").trim().toUpperCase(Locale.ROOT);
+        this.sendMode = switch (sendModeRaw) {
+            case "ASYNC_QUEUE" -> SendMode.ASYNC_QUEUE;
+            case "VANILLA" -> SendMode.VANILLA;
+            default -> SendMode.FLUSH_CONSOLIDATION;
+        };
+        this.flushConsolidationThreshold = clamp(
+                toml.getInt("server.flush-consolidation-threshold", DEFAULT_FLUSH_CONSOLIDATION_THRESHOLD),
+                1,
+                4096
+        );
+        this.broadcastCacheEnabled = toml.getBoolean("server.broadcast-cache-enabled", true);
+        this.broadcastCacheMaxEntries = clamp(
+                toml.getInt("server.broadcast-cache-max-entries", DEFAULT_BROADCAST_CACHE_MAX_ENTRIES),
+                16,
+                65536
+        );
+        this.broadcastCacheMaxBytes = clamp(
+                toml.getInt("server.broadcast-cache-max-bytes", DEFAULT_BROADCAST_CACHE_MAX_BYTES),
+                64 * 1024,
+                256 * 1024 * 1024
+        );
+
         this.queueSoftLimit = Math.max(1024, toml.getInt("server.queue-soft-limit", 16384));
         this.queueHardLimit = Math.max(this.queueSoftLimit + 1024, toml.getInt("server.queue-hard-limit", 65536));
         this.queueFlushThreshold = Math.max(16, Math.min(4096, toml.getInt("server.queue-flush-threshold", 256)));
@@ -91,11 +140,15 @@ public final class NetOptFabricConfig {
         this.standaloneRequired = toml.getBoolean("server.standalone-required", false);
         this.standaloneHandshakeTimeoutMs = Math.max(500, Math.min(15000,
                 toml.getInt("server.standalone-handshake-timeout-ms", 3000)));
+        this.allowBatchOnlyFallback = toml.getBoolean("server.allow-batch-only-fallback", false);
 
         boolean zstdEnabled = toml.getBoolean("compression.enabled", true) && ZstdNativeAvailability.isAvailable();
-        int windowLog = clamp(toml.getInt("compression.window-log", NetOptConstants.DEFAULT_WINDOW_LOG), 10, 24);
+        int windowLog = clamp(
+                toml.getInt("compression.window-log", NetOptConstants.DEFAULT_WINDOW_LOG),
+                NetOptConstants.MIN_WINDOW_LOG,
+                NetOptConstants.MAX_WINDOW_LOG
+        );
         int level = clamp(toml.getInt("compression.level", NetOptConstants.DEFAULT_COMPRESSION_LEVEL), -5, 12);
-        int fastLevel = clamp(toml.getInt("compression.fast-level", NetOptConstants.FAST_COMPRESSION_LEVEL), -5, 5);
         int s2cThreshold = clamp(toml.getInt("compression.s2c-compress-threshold", NetOptConstants.DEFAULT_S2C_COMPRESS_THRESHOLD), 0, 65536);
         int c2sThreshold = clamp(toml.getInt("compression.c2s-compress-threshold", NetOptConstants.DEFAULT_C2S_COMPRESS_THRESHOLD), 0, 65536);
         int maxBatchBytes = clamp(toml.getInt("compression.max-batch-bytes", NetOptConstants.DEFAULT_MAX_BATCH_BYTES), 1024, 1024 * 1024);
@@ -107,7 +160,7 @@ public final class NetOptFabricConfig {
                 true,
                 windowLog,
                 level,
-                fastLevel,
+                level,
                 s2cThreshold,
                 c2sThreshold,
                 flushThreshold,
@@ -131,8 +184,36 @@ public final class NetOptFabricConfig {
         return serverMode == ServerMode.BEHIND_VELOCITY;
     }
 
+    public boolean disableBackendCompression() {
+        return disableBackendCompression;
+    }
+
+    public boolean allowBatchOnlyFallback() {
+        return allowBatchOnlyFallback;
+    }
+
+    public SendMode sendMode() {
+        return sendMode;
+    }
+
+    public int flushConsolidationThreshold() {
+        return flushConsolidationThreshold;
+    }
+
+    public boolean broadcastCacheEnabled() {
+        return broadcastCacheEnabled;
+    }
+
+    public int broadcastCacheMaxEntries() {
+        return broadcastCacheMaxEntries;
+    }
+
+    public int broadcastCacheMaxBytes() {
+        return broadcastCacheMaxBytes;
+    }
+
     public boolean asyncSendEnabled() {
-        return asyncSendEnabled;
+        return sendMode == SendMode.ASYNC_QUEUE;
     }
 
     public int queueSoftLimit() {

@@ -8,13 +8,14 @@ import org.slf4j.Logger;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
 
 /**
  * 集中管理 Velocity 内部对象访问的 {@link MethodHandle} 缓存（GraalVM Native Image 友好）。
  * <ul>
  *   <li>提取客户端侧 Netty {@link Channel}；</li>
  *   <li>提取后端子服侧 Netty {@link Channel}；</li>
- *   <li>可选解析 Velocity 内部 {@code PingIdentifyPacket}，用于 CONFIGURATION 阶段 1-RTT 瞬时探测。</li>
+ *   <li>可选解析 Velocity 内部 {@code PingIdentifyPacket}，兼容 Velocity 3.4/3.5 无参构造器 + {@code id} 字段以及带参构造器/getter 变体。</li>
  * </ul>
  */
 public final class VelocityChannelAccessor {
@@ -29,7 +30,9 @@ public final class VelocityChannelAccessor {
     private volatile MethodHandle mcConnGetChannel;
 
     private volatile Class<?> pingPacketClass;
-    private volatile MethodHandle pingPacketCtor;
+    private volatile MethodHandle pingPacketIntCtor;
+    private volatile MethodHandle pingPacketNoArgCtor;
+    private volatile MethodHandle pingPacketSetId;
     private volatile MethodHandle pingPacketGetId;
     private volatile boolean pingPacketResolved;
 
@@ -91,16 +94,23 @@ public final class VelocityChannelAccessor {
 
     public boolean supportsPingProbe() {
         ensurePingPacketResolved();
-        return pingPacketClass != null && pingPacketCtor != null && pingPacketGetId != null;
+        return pingPacketClass != null
+                && pingPacketGetId != null
+                && (pingPacketIntCtor != null || (pingPacketNoArgCtor != null && pingPacketSetId != null));
     }
 
     public Object createPingPacket(int magicId) {
         ensurePingPacketResolved();
-        if (pingPacketCtor == null) {
-            return null;
-        }
         try {
-            return pingPacketCtor.invoke(magicId);
+            if (pingPacketIntCtor != null) {
+                return pingPacketIntCtor.invoke(magicId);
+            }
+            if (pingPacketNoArgCtor != null && pingPacketSetId != null) {
+                Object pkt = pingPacketNoArgCtor.invoke();
+                pingPacketSetId.invoke(pkt, magicId);
+                return pkt;
+            }
+            return null;
         } catch (Throwable t) {
             logger.debug("[pwt-netopt] 构造 PingIdentifyPacket 失败: {}", t.toString());
             return null;
@@ -125,20 +135,73 @@ public final class VelocityChannelAccessor {
             return;
         }
         pingPacketResolved = true;
-        MethodHandles.Lookup lookup = MethodHandles.publicLookup();
         for (String name : PING_PACKET_CANDIDATES) {
             try {
                 Class<?> cls = Class.forName(name, false, getClass().getClassLoader());
-                MethodHandle ctor = lookup.findConstructor(cls, MethodType.methodType(void.class, int.class));
-                MethodHandle getId = lookup.findVirtual(cls, "getId", MethodType.methodType(int.class));
-                this.pingPacketClass = cls;
-                this.pingPacketCtor = ctor;
-                this.pingPacketGetId = getId;
-                return;
+                if (bindPingPacketClass(cls)) {
+                    return;
+                }
             } catch (Throwable ignored) {
                 // 尝试下一个候选类名
             }
         }
         logger.info("[pwt-netopt] 未找到 Velocity 内部 PingIdentifyPacket，1-RTT 探测将使用 handshake-timeout-ms 兜底。");
+    }
+
+    /**
+     * 绑定目标 Ping 包类（公开包内可见，便于单元测试验证 Velocity 3.5.1 与其他构造器/字段变体）。
+     */
+    synchronized boolean bindPingPacketClass(Class<?> cls) {
+        MethodHandles.Lookup publicLookup = MethodHandles.publicLookup();
+        MethodHandle intCtor = null;
+        MethodHandle noArgCtor = null;
+        MethodHandle getId = null;
+        MethodHandle setId = null;
+
+        try {
+            intCtor = publicLookup.findConstructor(cls, MethodType.methodType(void.class, int.class));
+        } catch (Throwable ignored) {
+        }
+        try {
+            noArgCtor = publicLookup.findConstructor(cls, MethodType.methodType(void.class));
+        } catch (Throwable ignored) {
+        }
+        try {
+            getId = publicLookup.findVirtual(cls, "getId", MethodType.methodType(int.class));
+        } catch (Throwable ignored) {
+        }
+        try {
+            setId = publicLookup.findVirtual(cls, "setId", MethodType.methodType(void.class, int.class));
+        } catch (Throwable ignored) {
+        }
+
+        // Velocity 3.4 / 3.5 上游 PingIdentifyPacket 仅提供无参构造器与 private int id 字段
+        if (getId == null || (intCtor == null && setId == null)) {
+            try {
+                Field idField = cls.getDeclaredField("id");
+                if (idField.getType() == int.class) {
+                    idField.setAccessible(true);
+                    MethodHandles.Lookup lookup = MethodHandles.lookup();
+                    if (getId == null) {
+                        getId = lookup.unreflectGetter(idField);
+                    }
+                    if (intCtor == null && setId == null) {
+                        setId = lookup.unreflectSetter(idField);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (getId != null && (intCtor != null || (noArgCtor != null && setId != null))) {
+            this.pingPacketClass = cls;
+            this.pingPacketIntCtor = intCtor;
+            this.pingPacketNoArgCtor = noArgCtor;
+            this.pingPacketGetId = getId;
+            this.pingPacketSetId = setId;
+            this.pingPacketResolved = true;
+            return true;
+        }
+        return false;
     }
 }

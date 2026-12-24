@@ -22,9 +22,9 @@ import java.util.concurrent.TimeUnit;
  *   <li>Tick 对齐即时触发：接收 {@link NetOptSignal#FLUSH_NOW}（如 Velocity 监听后端 {@code channelReadComplete}）立即刷出；</li>
  *   <li>P0 高优包触发：接收 {@link NetOptSignal#FLUSH_PRIORITY} 立即连同当前批次一并写出；</li>
  *   <li>字节阈值切帧：普通缓冲达到 {@code flushThresholdBytes}（默认 16 KB）或无法容纳下一个包时切帧（{@code inBundle} 时延后至 Bundle 结束）；</li>
- *   <li>兜底微批定时器：{@code flushIntervalMs}（默认 8 ms）覆盖稀疏流量与非模组后端服。</li>
+ *   <li>兜底微批定时器：{@code flushIntervalMs}（默认 15 ms）覆盖稀疏流量与非模组后端服。</li>
  * </ol>
- * 同时支持 {@link NetOptSignal#RESET_WINDOW}（切服 Zstd 窗口重置）和自适应低延迟压缩等级切换（{@code level=1 / -1}）。
+ * 同时支持 {@link NetOptSignal#RESET_WINDOW}（切服 Zstd 窗口重置），全程稳定保持协商后的压缩等级，避免流式帧中途变更等级导致大包/区块压缩率退化。
  */
 public class NetOptBatchZstdEncoder extends ChannelDuplexHandler {
     private final NetOptCodecConfig config;
@@ -207,7 +207,6 @@ public class NetOptBatchZstdEncoder extends ChannelDuplexHandler {
         bundleTracker.reset();
         if (zstd != null) {
             zstd.resetCompressor();
-            zstd.resetLevel();
         }
         ByteBuf resetFrame = ctx.alloc().directBuffer(2);
         VarIntCodec.write(resetFrame, 1);
@@ -224,7 +223,6 @@ public class NetOptBatchZstdEncoder extends ChannelDuplexHandler {
         byte flags = NetOptConstants.FLAG_NONE;
         ByteBuf payloadToWrite;
         if (zstd != null && rawBytes >= config.s2cCompressThreshold()) {
-            updateAdaptiveCompressionLevel(rawBytes);
             payloadToWrite = zstd.compress(ctx.alloc(), buf);
             flags |= NetOptConstants.FLAG_COMPRESSED;
         } else {
@@ -277,7 +275,6 @@ public class NetOptBatchZstdEncoder extends ChannelDuplexHandler {
 
             ByteBuf finalPayload;
             if (zstd != null && payloadLen >= config.s2cCompressThreshold()) {
-                updateAdaptiveCompressionLevel(payloadLen);
                 compressed = zstd.compress(ctx.alloc(), payload);
                 finalPayload = compressed;
                 flags |= NetOptConstants.FLAG_COMPRESSED;
@@ -317,17 +314,6 @@ public class NetOptBatchZstdEncoder extends ChannelDuplexHandler {
         }
         if (failure != null) {
             ctx.fireExceptionCaught(failure);
-        }
-    }
-
-    private void updateAdaptiveCompressionLevel(int currentBatchBytes) {
-        if (zstd == null) {
-            return;
-        }
-        if (currentBatchBytes >= config.adaptiveFastWatermarkBytes()) {
-            zstd.setCompressionLevel(config.fastCompressionLevel());
-        } else {
-            zstd.resetLevel();
         }
     }
 
@@ -395,6 +381,10 @@ public class NetOptBatchZstdEncoder extends ChannelDuplexHandler {
         super.handlerRemoved(ctx);
     }
 
+    public void close() {
+        cleanup();
+    }
+
     private void cleanup() {
         if (closed) {
             return;
@@ -417,5 +407,9 @@ public class NetOptBatchZstdEncoder extends ChannelDuplexHandler {
 
     public int bufferedPackets() {
         return accumulator == null ? 0 : accumulator.packetCount();
+    }
+
+    public int currentCompressionLevel() {
+        return zstd != null ? zstd.getCurrentLevel() : config.compressionLevel();
     }
 }

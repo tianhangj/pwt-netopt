@@ -7,8 +7,13 @@ import com.github.luben.zstd.ZstdDecompressCtx;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.codec.DecoderException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import pwt.netopt.core.protocol.NetOptConstants;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -19,6 +24,30 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link #close()} 是幂等的，必须在 {@code channelInactive} 和 {@code handlerRemoved} 中调用。
  */
 public final class ZstdStreamContext implements AutoCloseable {
+    private static final Logger LOGGER = LoggerFactory.getLogger(ZstdStreamContext.class);
+
+    /**
+     * 兼容整合包中其他模组（如 Axiom）内置旧版 {@code zstd-jni} 覆盖类路径导致缺少
+     * {@code ZstdDecompressCtx.setLongMax(int)} 的情况：
+     * 存在时严格调用 {@code setLongMax(windowLog)}；不存在时安全跳过（libzstd 默认允许最大 windowLog=27，
+     * 完全兼容 10..22 滑动窗口，且本类已强制校验 {@code maxDecompressedBytes} 防压缩炸弹）。
+     */
+    private static final MethodHandle DECOMPRESS_SET_LONG_MAX;
+
+    static {
+        MethodHandle mh = null;
+        try {
+            mh = MethodHandles.publicLookup().findVirtual(
+                    ZstdDecompressCtx.class,
+                    "setLongMax",
+                    MethodType.methodType(ZstdDecompressCtx.class, int.class)
+            );
+        } catch (NoSuchMethodException | IllegalAccessException e) {
+            LOGGER.info("[pwt-netopt] 当前运行环境中的 zstd-jni 未提供 ZstdDecompressCtx.setLongMax(int)（通常由其他模组内置旧版 zstd-jni 导致），将回退使用 libzstd 默认解压窗口上限（兼容 windowLog 10..22）。");
+        }
+        DECOMPRESS_SET_LONG_MAX = mh;
+    }
+
     private final int windowLog;
     private final int defaultLevel;
     private final int maxDecompressedBytes;
@@ -26,28 +55,49 @@ public final class ZstdStreamContext implements AutoCloseable {
 
     private ZstdCompressCtx compressCtx;
     private ZstdDecompressCtx decompressCtx;
-    private int currentLevel;
 
     public ZstdStreamContext(int windowLog, int defaultLevel, int maxDecompressedBytes,
                              boolean initCompressor, boolean initDecompressor) {
-        this.windowLog = windowLog;
+        this.windowLog = Math.max(
+                NetOptConstants.MIN_WINDOW_LOG,
+                Math.min(NetOptConstants.MAX_WINDOW_LOG, windowLog)
+        );
         this.defaultLevel = defaultLevel;
-        this.currentLevel = defaultLevel;
         this.maxDecompressedBytes = maxDecompressedBytes;
 
         if (initCompressor) {
             ZstdCompressCtx ctx = new ZstdCompressCtx();
-            ctx.setLevel(defaultLevel);
-            ctx.setWindowLog(windowLog);
-            ctx.setContentSize(false);
-            ctx.setChecksum(false);
+            configureCompressor(ctx, this.defaultLevel, this.windowLog);
             this.compressCtx = ctx;
         }
         if (initDecompressor) {
             ZstdDecompressCtx dctx = new ZstdDecompressCtx();
-            dctx.setMagicless(false);
-            dctx.setLongMax(windowLog);
+            configureDecompressor(dctx, this.windowLog);
             this.decompressCtx = dctx;
+        }
+    }
+
+    /**
+     * 仅通过 {@code setWindowLog} 配置滑动窗口，严禁误启用 LDM（{@code setLong} / {@code setEnableLongDistanceMatching}）。
+     */
+    private static void configureCompressor(ZstdCompressCtx ctx, int level, int windowLog) {
+        ctx.setLevel(level);
+        ctx.setWindowLog(windowLog);
+        ctx.setContentSize(false);
+        ctx.setChecksum(false);
+    }
+
+    /**
+     * 仅通过 {@code setLongMax} 配置解压端允许的最大滑动窗口（旧版 zstd-jni 缺失该方法时安全跳过）。
+     */
+    private static void configureDecompressor(ZstdDecompressCtx dctx, int windowLog) {
+        dctx.setMagicless(false);
+        if (DECOMPRESS_SET_LONG_MAX != null) {
+            try {
+                DECOMPRESS_SET_LONG_MAX.invoke(dctx, windowLog);
+            } catch (Throwable t) {
+                throw new IllegalStateException("Failed to invoke ZstdDecompressCtx.setLongMax(" + windowLog + ")", t);
+            }
         }
     }
 
@@ -76,36 +126,26 @@ public final class ZstdStreamContext implements AutoCloseable {
     }
 
     public int getCurrentLevel() {
-        return currentLevel;
-    }
-
-    public void setCompressionLevel(int level) {
-        if (closed.get() || compressCtx == null || this.currentLevel == level) {
-            return;
-        }
-        this.currentLevel = level;
-        compressCtx.setLevel(level);
-    }
-
-    public void resetLevel() {
-        setCompressionLevel(defaultLevel);
+        return defaultLevel;
     }
 
     /**
-     * 重置压缩端滑动窗口（仅重置会话，保留参数）。
+     * 重置压缩端滑动窗口，并显式重新应用 level 与 windowLog 参数（防止原生 reset 清空参数）。
      */
     public void resetCompressor() {
         if (!closed.get() && compressCtx != null) {
             compressCtx.reset();
+            configureCompressor(compressCtx, this.defaultLevel, this.windowLog);
         }
     }
 
     /**
-     * 重置解压端滑动窗口（仅重置会话，保留参数）。
+     * 重置解压端滑动窗口，并显式重新应用 windowLogMax 参数（防止原生 reset 清空参数）。
      */
     public void resetDecompressor() {
         if (!closed.get() && decompressCtx != null) {
             decompressCtx.reset();
+            configureDecompressor(decompressCtx, this.windowLog);
         }
     }
 

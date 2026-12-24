@@ -56,8 +56,29 @@ class ProtocolAndPayloadTest {
         byte[] negBytes = neg.toBytes();
         NegotiatePayload decodedNeg = NegotiatePayload.fromBytes(negBytes);
         assertEquals(neg, decodedNeg);
+        assertEquals(NetOptConstants.DEFAULT_WINDOW_LOG, decodedNeg.windowLog());
+        assertEquals((byte) 20, decodedNeg.windowLog());
+        assertEquals(3, NetOptConstants.DEFAULT_COMPRESSION_LEVEL);
         assertTrue(decodedNeg.supportsZstd());
         assertTrue(decodedNeg.supportsBatch());
+
+        // windowLog 可配置范围 10..22 边界裁剪与解码校验
+        NegotiatePayload neg19 = NegotiatePayload.create(true, 19, 65536);
+        assertEquals((byte) 19, NegotiatePayload.fromBytes(neg19.toBytes()).windowLog());
+        assertEquals((byte) 22, NegotiatePayload.create(true, 25, 65536).windowLog());
+        assertEquals((byte) 10, NegotiatePayload.create(true, 8, 65536).windowLog());
+
+        // 解码时拒绝越界 windowLog (> 22 或 < 10)
+        ByteBuf invalidWl = Unpooled.buffer();
+        try {
+            VarIntCodec.write(invalidWl, NetOptConstants.PROTOCOL_VERSION);
+            invalidWl.writeByte(NetOptConstants.CAP_ALL);
+            invalidWl.writeByte(23);
+            VarIntCodec.write(invalidWl, 65536);
+            assertThrows(IllegalArgumentException.class, () -> NegotiatePayload.decode(invalidWl));
+        } finally {
+            invalidWl.release();
+        }
 
         AckPayload ack = new AckPayload(NetOptConstants.PROTOCOL_VERSION, NetOptConstants.CAP_BATCH_FRAME);
         byte[] ackBytes = ack.toBytes();

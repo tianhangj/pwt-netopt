@@ -2,6 +2,7 @@ package pwt.netopt.fabric;
 
 import io.netty.channel.Channel;
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
@@ -20,6 +21,8 @@ import pwt.netopt.fabric.network.ConnectionDuck;
 import pwt.netopt.fabric.network.NetOptPayloads;
 import pwt.netopt.fabric.network.NetOptPipelineHelper;
 import pwt.netopt.fabric.server.AsyncSendQueue;
+import pwt.netopt.fabric.server.BroadcastSerializationCache;
+import pwt.netopt.fabric.server.FlushConsolidator;
 
 import java.lang.reflect.Field;
 import java.util.Set;
@@ -33,7 +36,11 @@ public final class NetOptFabricMod implements ModInitializer {
     public static final String MOD_ID = "pwt_netopt";
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
     private static final Set<AsyncSendQueue> ACTIVE_QUEUES = ConcurrentHashMap.newKeySet();
-    private static NetOptFabricConfig config;
+    private static volatile NetOptFabricConfig config;
+    private static volatile BroadcastSerializationCache broadcastCache = new BroadcastSerializationCache(
+            NetOptFabricConfig.DEFAULT_BROADCAST_CACHE_MAX_ENTRIES,
+            NetOptFabricConfig.DEFAULT_BROADCAST_CACHE_MAX_BYTES
+    );
 
     @Override
     public void onInitialize() {
@@ -43,6 +50,7 @@ public final class NetOptFabricMod implements ModInitializer {
         } catch (Exception e) {
             LOGGER.warn("[pwt-netopt] 加载配置失败，使用默认值: {}", e.getMessage());
         }
+        broadcastCache = new BroadcastSerializationCache(config);
 
         // 注册 CONFIGURATION 阶段 4 个握手载荷
         PayloadTypeRegistry.clientboundConfiguration().register(
@@ -54,18 +62,45 @@ public final class NetOptFabricMod implements ModInitializer {
         PayloadTypeRegistry.serverboundConfiguration().register(
                 NetOptPayloads.SWITCH_READY_TYPE, NetOptPayloads.SwitchReadyCustomPayload.STREAM_CODEC);
 
-        // Tick 结束统一唤醒所有在线连接的异步发包队列（并向 Velocity 提供天然 Tick 边界）
+        // 绑定服务器主线程并在 Tick 末统一执行 Flush 合并与广播缓存全量释放（严禁跨 Tick 滞留）
+        ServerLifecycleEvents.SERVER_STARTING.register(server ->
+                broadcastCache.setMainThread(server.getRunningThread()));
+        ServerTickEvents.START_SERVER_TICK.register(server ->
+                broadcastCache.setMainThread(Thread.currentThread()));
         ServerTickEvents.END_SERVER_TICK.register(server -> {
-            for (AsyncSendQueue queue : ACTIVE_QUEUES) {
-                queue.signalTickFlush();
+            try {
+                FlushConsolidator.flushAllDirty();
+                for (AsyncSendQueue queue : ACTIVE_QUEUES) {
+                    queue.signalTickFlush();
+                }
+            } finally {
+                broadcastCache.clearAndRelease();
             }
+        });
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            try {
+                FlushConsolidator.flushAllDirty();
+            } finally {
+                broadcastCache.clearAndRelease();
+                broadcastCache.setMainThread(null);
+            }
+        });
+        ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+            broadcastCache.clearAndRelease();
+            broadcastCache.setMainThread(null);
         });
 
         // STANDALONE 直连模式：注册服务端 CONFIGURATION 握手逻辑
         registerStandaloneHandshake();
 
-        LOGGER.info("[pwt-netopt] Fabric 模块已初始化 (mode={}, asyncSend={}, zstd={})",
-                config.serverMode(), config.asyncSendEnabled(), ZstdNativeAvailability.isAvailable());
+        LOGGER.info("[pwt-netopt] Fabric 模块已初始化 (mode={}, sendMode={}, flushThreshold={}, broadcastCache={}, windowLog={}, level={}, zstd={})",
+                config.serverMode(),
+                config.sendMode(),
+                config.flushConsolidationThreshold(),
+                config.broadcastCacheEnabled(),
+                config.codecConfig().windowLog(),
+                config.codecConfig().compressionLevel(),
+                ZstdNativeAvailability.isAvailable());
     }
 
     private void registerStandaloneHandshake() {
@@ -77,16 +112,33 @@ public final class NetOptFabricMod implements ModInitializer {
                 context.responseSender().disconnect(Component.literal("pwt-netopt protocol version mismatch"));
                 return;
             }
-            byte serverCaps = config.codecConfig().zstdEnabled() ? NetOptConstants.CAP_ALL : NetOptConstants.CAP_BATCH_FRAME;
-            byte negotiated = (byte) (serverCaps & payload.payload().acceptedCaps());
-            if (negotiated == 0) {
+            Channel ch = extractChannelFromListener(context.packetListener());
+            if (ch == null || !ch.isActive()) {
                 return;
             }
-            Channel ch = extractChannelFromListener(context.packetListener());
-            if (ch != null) {
-                ch.attr(StandaloneKeys.NEGOTIATED_CAPS).set(negotiated);
-                context.responseSender().sendPacket(NetOptPayloads.SwitchCustomPayload.INSTANCE);
+            StandaloneNegotiation snapshot = ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).get();
+            if (snapshot == null) {
+                return;
             }
+            ch.attr(StandaloneKeys.MOD_VERIFIED).set(Boolean.TRUE);
+
+            byte serverCaps = snapshot.codecSnapshot().zstdEnabled()
+                    ? NetOptConstants.CAP_ALL
+                    : NetOptConstants.CAP_BATCH_FRAME;
+            byte negotiated = (byte) (serverCaps & payload.payload().acceptedCaps());
+            if (negotiated == 0) {
+                ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(null);
+                return;
+            }
+            // P1-4：缺少 Zstd 时默认不降级为无压缩 batch-only，优先保留原版 zlib 压缩，同时已满足模组安装校验
+            if ((negotiated & NetOptConstants.CAP_ZSTD_STREAM) == 0 && !config.allowBatchOnlyFallback()) {
+                LOGGER.warn("[pwt-netopt] STANDALONE 协商结果不含 Zstd (caps=0x{}), 保留原版压缩不切换传输层。",
+                        String.format("%02X", negotiated));
+                ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(null);
+                return;
+            }
+            ch.attr(StandaloneKeys.NEGOTIATED_CAPS).set(negotiated);
+            context.responseSender().sendPacket(NetOptPayloads.SwitchCustomPayload.INSTANCE);
         });
 
         ServerConfigurationNetworking.registerGlobalReceiver(NetOptPayloads.SWITCH_READY_TYPE, (payload, context) -> {
@@ -94,16 +146,16 @@ public final class NetOptFabricMod implements ModInitializer {
                 return;
             }
             Channel ch = extractChannelFromListener(context.packetListener());
-            if (ch == null) {
+            if (ch == null || !ch.isActive()) {
                 return;
             }
             Byte caps = ch.attr(StandaloneKeys.NEGOTIATED_CAPS).getAndSet(null);
-            if (caps == null) {
+            StandaloneNegotiation snapshot = ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).getAndSet(null);
+            if (caps == null || snapshot == null) {
                 return;
             }
-            NetOptCodecConfig base = config.codecConfig();
-            NetOptCodecConfig activeCfg = NetOptCodecConfig.fromNegotiatedCaps(
-                    caps, base.windowLog(), base.maxBatchBytes());
+            NetOptCodecConfig activeCfg = snapshot.codecSnapshot().withNegotiated(
+                    caps, snapshot.windowLog(), snapshot.maxBatchBytes());
             NetOptPipelineHelper.switchServerPipeline(ch, activeCfg, config.debugPipeline());
             Connection conn = extractConnectionFromListener(context.packetListener());
             if (conn instanceof ConnectionDuck duck) {
@@ -124,20 +176,25 @@ public final class NetOptFabricMod implements ModInitializer {
                 }
                 return;
             }
+            Channel ch = extractChannelFromListener(handler);
+            if (ch == null || !ch.isActive()) {
+                return;
+            }
             NetOptCodecConfig base = config.codecConfig();
-            NegotiatePayload neg = NegotiatePayload.createDefault(base.zstdEnabled(), base.maxBatchBytes());
+            NegotiatePayload neg = NegotiatePayload.create(base.zstdEnabled(), base.windowLog(), base.maxBatchBytes());
+            ch.attr(StandaloneKeys.MOD_VERIFIED).set(Boolean.FALSE);
+            ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(
+                    new StandaloneNegotiation(base, neg.windowLog(), neg.maxBatchBytes()));
             ServerConfigurationNetworking.send(handler, new NetOptPayloads.NegotiateCustomPayload(neg));
 
             if (config.standaloneRequired()) {
-                Channel ch = extractChannelFromListener(handler);
-                if (ch != null) {
-                    ch.eventLoop().schedule(() -> {
-                        Connection conn = extractConnectionFromListener(handler);
-                        if (conn instanceof ConnectionDuck duck && !duck.netopt$isNetOptActive() && ch.isActive()) {
-                            conn.disconnect(Component.literal("本服务器需要安装 pwt-netopt 模组。"));
-                        }
-                    }, config.standaloneHandshakeTimeoutMs(), TimeUnit.MILLISECONDS);
-                }
+                ch.eventLoop().schedule(() -> {
+                    Connection conn = extractConnectionFromListener(handler);
+                    boolean verified = Boolean.TRUE.equals(ch.attr(StandaloneKeys.MOD_VERIFIED).get());
+                    if (conn instanceof ConnectionDuck duck && !duck.netopt$isNetOptActive() && !verified && ch.isActive()) {
+                        conn.disconnect(Component.literal("本服务器需要安装 pwt-netopt 模组。"));
+                    }
+                }, config.standaloneHandshakeTimeoutMs(), TimeUnit.MILLISECONDS);
             }
         });
     }
@@ -171,6 +228,10 @@ public final class NetOptFabricMod implements ModInitializer {
         return config;
     }
 
+    public static BroadcastSerializationCache getBroadcastCache() {
+        return broadcastCache;
+    }
+
     public static void registerQueue(AsyncSendQueue queue) {
         ACTIVE_QUEUES.add(queue);
     }
@@ -179,8 +240,14 @@ public final class NetOptFabricMod implements ModInitializer {
         ACTIVE_QUEUES.remove(queue);
     }
 
+    private record StandaloneNegotiation(NetOptCodecConfig codecSnapshot, byte windowLog, int maxBatchBytes) {}
+
     private static final class StandaloneKeys {
         static final io.netty.util.AttributeKey<Byte> NEGOTIATED_CAPS =
                 io.netty.util.AttributeKey.valueOf("pwt_netopt:negotiated_caps");
+        static final io.netty.util.AttributeKey<StandaloneNegotiation> NEGOTIATION_SNAPSHOT =
+                io.netty.util.AttributeKey.valueOf("pwt_netopt:negotiation_snapshot");
+        static final io.netty.util.AttributeKey<Boolean> MOD_VERIFIED =
+                io.netty.util.AttributeKey.valueOf("pwt_netopt:mod_verified");
     }
 }

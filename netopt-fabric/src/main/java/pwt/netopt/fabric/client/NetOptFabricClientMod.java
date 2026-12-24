@@ -38,7 +38,7 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
     public void onInitializeClient() {
         boolean zstdOk = ZstdNativeAvailability.isAvailable();
         if (!zstdOk) {
-            LOGGER.warn("[pwt-netopt] 客户端 zstd-jni 加载失败，将降级为仅合帧模式 (batch-only)。");
+            LOGGER.warn("[pwt-netopt] 客户端 zstd-jni 加载失败，将仅通告基础能力并由服务端决定是否保留原版压缩。");
         }
 
         ClientConfigurationNetworking.registerGlobalReceiver(NetOptPayloads.NEGOTIATE_TYPE, (msg, context) -> {
@@ -82,15 +82,21 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
                     NetOptPayloads.SwitchReadyCustomPayload.INSTANCE,
                     (ChannelFutureListener) future -> {
                         if (future.isSuccess() && ch.isActive()) {
-                            NetOptPipelineHelper.switchClientPipeline(ch, codecConfig, debug);
-                            if (neg.connection instanceof ConnectionDuck duck) {
-                                duck.netopt$markNetOptActive();
+                            try {
+                                NetOptPipelineHelper.switchClientPipeline(ch, codecConfig, debug);
+                                if (neg.connection instanceof ConnectionDuck duck) {
+                                    duck.netopt$markNetOptActive();
+                                }
+                            } catch (Throwable t) {
+                                LOGGER.error("[pwt-netopt] 客户端切换 Pipeline 失败，关闭连接防止半切换状态。", t);
+                                ch.close();
                             }
                         }
                     }
             );
         });
 
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> pending.set(null));
         ClientConfigurationConnectionEvents.DISCONNECT.register((handler, client) -> pending.set(null));
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> pending.set(null));
     }
