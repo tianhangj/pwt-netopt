@@ -12,4 +12,7 @@ public interface TrafficObserver {
 
     default void onC2sFrame(long rawBytes, long wireBytes, int packetCount) {
     }
+
+    default void onS2cCacheEvent(long rawBytes, boolean hit) {
+    }
 }

@@ -17,11 +17,14 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * 零 {@code PacketEvents} 依赖的轻量 SQLite (WAL) 流量统计存储层。
- * 直接记录 {@code NETOPT} 与 {@code VANILLA} 两种协议模式下的 Raw/Wire/Packets/Frames。
+ * 直接记录 {@code NETOPT} 与 {@code VANILLA} 两种协议模式下的 Raw/Wire/Packets/Frames 与 S2C 会话缓存命中收益。
  */
 public final class SqliteTrafficStorage implements AutoCloseable {
     private static final DateTimeFormatter HOUR_FMT =
@@ -52,21 +55,26 @@ public final class SqliteTrafficStorage implements AutoCloseable {
 
             st.execute("""
                 CREATE TABLE IF NOT EXISTS hourly_player_traffic (
-                    hour_ts       INTEGER NOT NULL,
-                    server_name   TEXT    NOT NULL,
-                    player_uuid   TEXT    NOT NULL,
-                    protocol_mode TEXT    NOT NULL,
-                    player_name   TEXT    NOT NULL,
-                    s2c_raw       INTEGER NOT NULL DEFAULT 0,
-                    s2c_wire      INTEGER NOT NULL DEFAULT 0,
-                    s2c_packets   INTEGER NOT NULL DEFAULT 0,
-                    s2c_frames    INTEGER NOT NULL DEFAULT 0,
-                    c2s_raw       INTEGER NOT NULL DEFAULT 0,
-                    c2s_wire      INTEGER NOT NULL DEFAULT 0,
-                    c2s_packets   INTEGER NOT NULL DEFAULT 0,
+                    hour_ts             INTEGER NOT NULL,
+                    server_name         TEXT    NOT NULL,
+                    player_uuid         TEXT    NOT NULL,
+                    protocol_mode       TEXT    NOT NULL,
+                    player_name         TEXT    NOT NULL,
+                    s2c_raw             INTEGER NOT NULL DEFAULT 0,
+                    s2c_wire            INTEGER NOT NULL DEFAULT 0,
+                    s2c_packets         INTEGER NOT NULL DEFAULT 0,
+                    s2c_frames          INTEGER NOT NULL DEFAULT 0,
+                    s2c_cache_hits      INTEGER NOT NULL DEFAULT 0,
+                    s2c_cache_hit_bytes INTEGER NOT NULL DEFAULT 0,
+                    c2s_raw             INTEGER NOT NULL DEFAULT 0,
+                    c2s_wire            INTEGER NOT NULL DEFAULT 0,
+                    c2s_packets         INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (hour_ts, server_name, player_uuid, protocol_mode)
                 );
             """);
+
+            // 兼容旧版 v1 数据库：平滑迁移新增的 S2C 会话缓存统计列
+            migrateTrafficColumns(st);
 
             st.execute("""
                 CREATE TABLE IF NOT EXISTS hourly_player_online (
@@ -86,6 +94,26 @@ public final class SqliteTrafficStorage implements AutoCloseable {
         }
     }
 
+    private void migrateTrafficColumns(Statement st) throws SQLException {
+        Set<String> columns = new HashSet<>();
+        try (ResultSet rs = st.executeQuery("PRAGMA table_info(hourly_player_traffic);")) {
+            while (rs.next()) {
+                String name = rs.getString("name");
+                if (name != null) {
+                    columns.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        if (!columns.contains("s2c_cache_hits")) {
+            st.execute("ALTER TABLE hourly_player_traffic ADD COLUMN s2c_cache_hits INTEGER NOT NULL DEFAULT 0;");
+            logger.info("[pwt-netopt] 已为旧版 SQLite 表 hourly_player_traffic 平滑迁移列 s2c_cache_hits。");
+        }
+        if (!columns.contains("s2c_cache_hit_bytes")) {
+            st.execute("ALTER TABLE hourly_player_traffic ADD COLUMN s2c_cache_hit_bytes INTEGER NOT NULL DEFAULT 0;");
+            logger.info("[pwt-netopt] 已为旧版 SQLite 表 hourly_player_traffic 平滑迁移列 s2c_cache_hit_bytes。");
+        }
+    }
+
     public synchronized void batchUpsert(List<TrafficRow> trafficRows, List<OnlineRow> onlineRows) throws SQLException {
         if (connection == null || connection.isClosed()) {
             return;
@@ -98,17 +126,20 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                     INSERT INTO hourly_player_traffic
                         (hour_ts, server_name, player_uuid, protocol_mode, player_name,
                          s2c_raw, s2c_wire, s2c_packets, s2c_frames,
+                         s2c_cache_hits, s2c_cache_hit_bytes,
                          c2s_raw, c2s_wire, c2s_packets)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(hour_ts, server_name, player_uuid, protocol_mode) DO UPDATE SET
-                        player_name = excluded.player_name,
-                        s2c_raw     = s2c_raw + excluded.s2c_raw,
-                        s2c_wire    = s2c_wire + excluded.s2c_wire,
-                        s2c_packets = s2c_packets + excluded.s2c_packets,
-                        s2c_frames  = s2c_frames + excluded.s2c_frames,
-                        c2s_raw     = c2s_raw + excluded.c2s_raw,
-                        c2s_wire    = c2s_wire + excluded.c2s_wire,
-                        c2s_packets = c2s_packets + excluded.c2s_packets
+                        player_name         = excluded.player_name,
+                        s2c_raw             = s2c_raw + excluded.s2c_raw,
+                        s2c_wire            = s2c_wire + excluded.s2c_wire,
+                        s2c_packets         = s2c_packets + excluded.s2c_packets,
+                        s2c_frames          = s2c_frames + excluded.s2c_frames,
+                        s2c_cache_hits      = s2c_cache_hits + excluded.s2c_cache_hits,
+                        s2c_cache_hit_bytes = s2c_cache_hit_bytes + excluded.s2c_cache_hit_bytes,
+                        c2s_raw             = c2s_raw + excluded.c2s_raw,
+                        c2s_wire            = c2s_wire + excluded.c2s_wire,
+                        c2s_packets         = c2s_packets + excluded.c2s_packets
                 """;
                 try (PreparedStatement ps = connection.prepareStatement(sql)) {
                     for (TrafficRow r : trafficRows) {
@@ -121,9 +152,11 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                         ps.setLong(7, r.s2cWire());
                         ps.setLong(8, r.s2cPackets());
                         ps.setLong(9, r.s2cFrames());
-                        ps.setLong(10, r.c2sRaw());
-                        ps.setLong(11, r.c2sWire());
-                        ps.setLong(12, r.c2sPackets());
+                        ps.setLong(10, r.s2cCacheHits());
+                        ps.setLong(11, r.s2cCacheHitBytes());
+                        ps.setLong(12, r.c2sRaw());
+                        ps.setLong(13, r.c2sWire());
+                        ps.setLong(14, r.c2sPackets());
                         ps.addBatch();
                     }
                     ps.executeBatch();
@@ -180,6 +213,8 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                    SUM(t.s2c_wire) AS s2c_wire,
                    SUM(t.s2c_packets) AS s2c_packets,
                    SUM(t.s2c_frames) AS s2c_frames,
+                   SUM(t.s2c_cache_hits) AS s2c_cache_hits,
+                   SUM(t.s2c_cache_hit_bytes) AS s2c_cache_hit_bytes,
                    SUM(t.c2s_raw) AS c2s_raw,
                    SUM(t.c2s_wire) AS c2s_wire,
                    SUM(t.c2s_packets) AS c2s_packets,
@@ -224,6 +259,8 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                    SUM(t.s2c_wire) AS s2c_wire,
                    SUM(t.s2c_packets) AS s2c_packets,
                    SUM(t.s2c_frames) AS s2c_frames,
+                   SUM(t.s2c_cache_hits) AS s2c_cache_hits,
+                   SUM(t.s2c_cache_hit_bytes) AS s2c_cache_hit_bytes,
                    SUM(t.c2s_raw) AS c2s_raw,
                    SUM(t.c2s_wire) AS c2s_wire,
                    SUM(t.c2s_packets) AS c2s_packets,
@@ -263,6 +300,8 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                    SUM(t.s2c_wire) AS s2c_wire,
                    SUM(t.s2c_packets) AS s2c_packets,
                    SUM(t.s2c_frames) AS s2c_frames,
+                   SUM(t.s2c_cache_hits) AS s2c_cache_hits,
+                   SUM(t.s2c_cache_hit_bytes) AS s2c_cache_hit_bytes,
                    SUM(t.c2s_raw) AS c2s_raw,
                    SUM(t.c2s_wire) AS c2s_wire,
                    SUM(t.c2s_packets) AS c2s_packets,
@@ -294,6 +333,7 @@ public final class SqliteTrafficStorage implements AutoCloseable {
         String sql = """
             SELECT hour_ts, server_name, player_uuid, protocol_mode, player_name,
                    s2c_raw, s2c_wire, s2c_packets, s2c_frames,
+                   s2c_cache_hits, s2c_cache_hit_bytes,
                    c2s_raw, c2s_wire, c2s_packets
             FROM hourly_player_traffic
             WHERE hour_ts >= ?
@@ -301,7 +341,7 @@ public final class SqliteTrafficStorage implements AutoCloseable {
         """;
         try (PreparedStatement ps = connection.prepareStatement(sql);
              BufferedWriter bw = Files.newBufferedWriter(outPath, StandardCharsets.UTF_8)) {
-            bw.write("hour,server,player_uuid,protocol_mode,player_name,s2c_raw_bytes,s2c_wire_bytes,s2c_packets,s2c_frames,avg_pkts_per_frame,s2c_save_pct,c2s_raw_bytes,c2s_wire_bytes,c2s_packets\n");
+            bw.write("hour,server,player_uuid,protocol_mode,player_name,s2c_raw_bytes,s2c_wire_bytes,s2c_packets,s2c_frames,avg_pkts_per_frame,s2c_save_pct,s2c_cache_hits,s2c_cache_hit_bytes,s2c_cache_hit_rate_pct,c2s_raw_bytes,c2s_wire_bytes,c2s_packets\n");
             ps.setLong(1, sinceHourTs);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
@@ -309,9 +349,13 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                     long s2cWire = rs.getLong("s2c_wire");
                     long s2cPkts = rs.getLong("s2c_packets");
                     long s2cFrames = rs.getLong("s2c_frames");
+                    long s2cCacheHits = rs.getLong("s2c_cache_hits");
+                    long s2cCacheHitBytes = rs.getLong("s2c_cache_hit_bytes");
                     double avgPktsPerFrame = s2cFrames > 0 ? (double) s2cPkts / s2cFrames : 0.0;
                     double savePct = s2cRaw > 0 ? (1.0 - (double) s2cWire / s2cRaw) * 100.0 : 0.0;
-                    bw.write(String.format("%s,%s,%s,%s,%s,%d,%d,%d,%d,%.2f,%.2f%%,%d,%d,%d\n",
+                    double cacheHitRatePct = s2cRaw > 0 ? (double) s2cCacheHitBytes * 100.0 / s2cRaw : 0.0;
+                    bw.write(String.format(Locale.ROOT,
+                            "%s,%s,%s,%s,%s,%d,%d,%d,%d,%.2f,%.2f%%,%d,%d,%.2f%%,%d,%d,%d\n",
                             HOUR_FMT.format(Instant.ofEpochSecond(rs.getLong("hour_ts"))),
                             rs.getString("server_name"),
                             rs.getString("player_uuid"),
@@ -319,6 +363,7 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                             rs.getString("player_name"),
                             s2cRaw, s2cWire, s2cPkts, s2cFrames,
                             avgPktsPerFrame, savePct,
+                            s2cCacheHits, s2cCacheHitBytes, cacheHitRatePct,
                             rs.getLong("c2s_raw"), rs.getLong("c2s_wire"), rs.getLong("c2s_packets")));
                 }
             }
@@ -334,6 +379,8 @@ public final class SqliteTrafficStorage implements AutoCloseable {
                 rs.getLong("s2c_wire"),
                 rs.getLong("s2c_packets"),
                 rs.getLong("s2c_frames"),
+                rs.getLong("s2c_cache_hits"),
+                rs.getLong("s2c_cache_hit_bytes"),
                 rs.getLong("c2s_raw"),
                 rs.getLong("c2s_wire"),
                 rs.getLong("c2s_packets"),
@@ -354,8 +401,18 @@ public final class SqliteTrafficStorage implements AutoCloseable {
     public record TrafficRow(
             long hourTs, String serverName, String playerUuid, String protocolMode, String playerName,
             long s2cRaw, long s2cWire, long s2cPackets, long s2cFrames,
+            long s2cCacheHits, long s2cCacheHitBytes,
             long c2sRaw, long c2sWire, long c2sPackets
-    ) {}
+    ) {
+        public TrafficRow(
+                long hourTs, String serverName, String playerUuid, String protocolMode, String playerName,
+                long s2cRaw, long s2cWire, long s2cPackets, long s2cFrames,
+                long c2sRaw, long c2sWire, long c2sPackets
+        ) {
+            this(hourTs, serverName, playerUuid, protocolMode, playerName,
+                    s2cRaw, s2cWire, s2cPackets, s2cFrames, 0L, 0L, c2sRaw, c2sWire, c2sPackets);
+        }
+    }
 
     public record OnlineRow(
             long hourTs, String serverName, String playerUuid, String playerName, long activeSec
@@ -364,14 +421,31 @@ public final class SqliteTrafficStorage implements AutoCloseable {
     public record ModeSummaryRow(
             String label, String protocolMode,
             long s2cRaw, long s2cWire, long s2cPackets, long s2cFrames,
+            long s2cCacheHits, long s2cCacheHitBytes,
             long c2sRaw, long c2sWire, long c2sPackets, long activeSec
     ) {
+        public ModeSummaryRow(
+                String label, String protocolMode,
+                long s2cRaw, long s2cWire, long s2cPackets, long s2cFrames,
+                long c2sRaw, long c2sWire, long c2sPackets, long activeSec
+        ) {
+            this(label, protocolMode, s2cRaw, s2cWire, s2cPackets, s2cFrames, 0L, 0L,
+                    c2sRaw, c2sWire, c2sPackets, activeSec);
+        }
+
         public double avgPktsPerFrame() {
             return s2cFrames > 0 ? (double) s2cPackets / s2cFrames : 0.0;
         }
 
         public double s2cSavePct() {
             return s2cRaw > 0 ? (1.0 - (double) s2cWire / s2cRaw) * 100.0 : 0.0;
+        }
+
+        /**
+         * S2C 会话缓存字节命中率（{@code s2c_cache_hit_bytes / s2c_raw * 100%}）。
+         */
+        public double s2cCacheHitRatePct() {
+            return s2cRaw > 0 ? (double) s2cCacheHitBytes * 100.0 / s2cRaw : 0.0;
         }
     }
 }

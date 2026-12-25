@@ -109,6 +109,19 @@ public final class NetOptPipelineSwitcher {
                                 rawBytes, wireBytes, packetCount
                         );
                     }
+
+                    @Override
+                    public void onS2cCacheEvent(long rawBytes, boolean hit) {
+                        if (hit) {
+                            aggregator.recordS2cCacheHit(
+                                    session.currentServerName(),
+                                    session.uuid().toString(),
+                                    session.username(),
+                                    "NETOPT",
+                                    rawBytes
+                            );
+                        }
+                    }
                 };
 
                 decoder = new NetOptFrameDecoder(codecConfig, true, observer);
@@ -161,7 +174,13 @@ public final class NetOptPipelineSwitcher {
                 session.forceState(NetOptSession.State.ACTIVE);
 
                 if (debugPipeline && loggedSampleSwitch.compareAndSet(false, true)) {
-                    logger.info("[pwt-netopt Debug] 玩家 {} 已切换 Pipeline: {}", session.username(), pipeline.names());
+                    NetOptCodecConfig.SessionCacheConfig sc = codecConfig.sessionCache();
+                    logger.info("[pwt-netopt Debug] 玩家 {} 已切换 Pipeline (sessionCache={}, slots={}, maxMB={}): {}",
+                            session.username(),
+                            sc.enabled(),
+                            sc.maxSlots(),
+                            sc.maxCacheBytes() / (1024 * 1024),
+                            pipeline.names());
                 }
                 if (onSuccess != null) {
                     onSuccess.run();

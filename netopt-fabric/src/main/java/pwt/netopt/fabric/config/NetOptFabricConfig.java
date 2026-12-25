@@ -68,6 +68,12 @@ public final class NetOptFabricConfig {
             flush-threshold-bytes = 16384
             max-batch-bytes = 65536
             flush-interval-ms = 15
+
+            [cache]
+            # 客户端（及 STANDALONE 服务端）S2C 会话内大包缓存上限
+            enabled = true
+            max-slots = 2048
+            max-cache-mb = 32
             """;
 
     private volatile boolean debugPipeline;
@@ -86,7 +92,11 @@ public final class NetOptFabricConfig {
     private volatile boolean standaloneRequired = false;
     private volatile int standaloneHandshakeTimeoutMs = 3000;
     private volatile boolean allowBatchOnlyFallback = false;
-    private volatile NetOptCodecConfig codecConfig = NetOptCodecConfig.defaultS2c(true, true);
+    private volatile boolean cacheEnabled = true;
+    private volatile int cacheMaxSlots = NetOptConstants.DEFAULT_CACHE_MAX_SLOTS;
+    private volatile int cacheMaxBytes = NetOptConstants.DEFAULT_CACHE_MAX_BYTES;
+    private volatile NetOptCodecConfig codecConfig = NetOptCodecConfig.defaultS2c(
+            true, true, NetOptCodecConfig.SessionCacheConfig.DEFAULT);
 
     private final Path configPath;
 
@@ -155,6 +165,24 @@ public final class NetOptFabricConfig {
         int flushThreshold = clamp(toml.getInt("compression.flush-threshold-bytes", NetOptConstants.DEFAULT_FLUSH_THRESHOLD_BYTES), 1024, maxBatchBytes);
         int flushIntervalMs = clamp(toml.getInt("compression.flush-interval-ms", NetOptConstants.DEFAULT_FLUSH_INTERVAL_MS), 0, 100);
 
+        this.cacheEnabled = toml.getBoolean("cache.enabled", true);
+        this.cacheMaxSlots = clamp(toml.getInt("cache.max-slots", NetOptConstants.DEFAULT_CACHE_MAX_SLOTS), 1, NetOptConstants.MAX_CACHE_SLOTS);
+        int cacheMaxMb = clamp(toml.getInt("cache.max-cache-mb", NetOptConstants.DEFAULT_CACHE_MAX_BYTES / (1024 * 1024)), 1, 256);
+        this.cacheMaxBytes = cacheMaxMb * 1024 * 1024;
+        int cacheMinEntry = clamp(
+                toml.getInt("cache.min-entry-bytes", NetOptConstants.DEFAULT_CACHE_MIN_ENTRY_BYTES),
+                64,
+                Math.min(this.cacheMaxBytes, NetOptConstants.DEFAULT_MAX_FRAME_BYTES)
+        );
+        int cacheMaxEntry = clamp(
+                toml.getInt("cache.max-entry-bytes", NetOptConstants.DEFAULT_CACHE_MAX_ENTRY_BYTES),
+                cacheMinEntry,
+                Math.min(this.cacheMaxBytes, NetOptConstants.DEFAULT_MAX_FRAME_BYTES)
+        );
+        NetOptCodecConfig.SessionCacheConfig sessionCache = this.cacheEnabled
+                ? NetOptCodecConfig.SessionCacheConfig.of(this.cacheMaxSlots, this.cacheMaxBytes, cacheMinEntry, cacheMaxEntry)
+                : NetOptCodecConfig.SessionCacheConfig.DISABLED;
+
         this.codecConfig = new NetOptCodecConfig(
                 zstdEnabled,
                 true,
@@ -168,7 +196,9 @@ public final class NetOptFabricConfig {
                 flushIntervalMs,
                 NetOptConstants.DEFAULT_ADAPTIVE_FAST_WATERMARK_BYTES,
                 NetOptConstants.DEFAULT_MAX_FRAME_BYTES,
-                NetOptConstants.DEFAULT_MAX_DECOMPRESSED_BYTES
+                NetOptConstants.DEFAULT_MAX_DECOMPRESSED_BYTES,
+                false,
+                sessionCache
         );
     }
 
@@ -242,6 +272,22 @@ public final class NetOptFabricConfig {
 
     public int standaloneHandshakeTimeoutMs() {
         return standaloneHandshakeTimeoutMs;
+    }
+
+    public boolean cacheEnabled() {
+        return cacheEnabled;
+    }
+
+    public int cacheMaxSlots() {
+        return cacheMaxSlots;
+    }
+
+    public int cacheMaxBytes() {
+        return cacheMaxBytes;
+    }
+
+    public int cacheMaxMb() {
+        return cacheMaxBytes / (1024 * 1024);
     }
 
     public NetOptCodecConfig codecConfig() {

@@ -160,9 +160,13 @@ public final class NetOptCommand implements SimpleCommand {
                     case "revoke" -> handleRevoke(src, args);
                     case "reload" -> {
                         config.load();
+                        NetOptCodecConfig.SessionCacheConfig sc = config.codecConfig().sessionCache();
                         src.sendMessage(Component.text("[pwt-netopt] 配置已重新加载 (policy=" + config.policy()
                                 + ", windowLog=" + config.codecConfig().windowLog()
-                                + ", level=" + config.codecConfig().compressionLevel() + ")。", NamedTextColor.GREEN));
+                                + ", level=" + config.codecConfig().compressionLevel()
+                                + ", sessionCache=" + sc.enabled()
+                                + (sc.enabled() ? "(" + sc.maxSlots() + "槽/" + (sc.maxCacheBytes() / (1024 * 1024)) + "MB)" : "")
+                                + ")。", NamedTextColor.GREEN));
                     }
                     case "flush" -> {
                         aggregator.flushToDatabase();
@@ -285,11 +289,16 @@ public final class NetOptCommand implements SimpleCommand {
             src.sendMessage(Component.text("当前无活跃 NetOpt 会话记录。", NamedTextColor.GRAY));
         } else {
             NetOptSession.NegotiationSnapshot snap = s.negotiationSnapshot();
+            NetOptCodecConfig.SessionCacheConfig sc = s.negotiatedSessionCache();
+            String cacheDetail = sc.enabled()
+                    ? String.format(" | 缓存=%d槽/%dMB", sc.maxSlots(), sc.maxCacheBytes() / (1024 * 1024))
+                    : "";
             String codecDetail = (s.state() == NetOptSession.State.ACTIVE && snap != null)
-                    ? String.format(" | 窗口=%d(%s) | 等级=%d",
+                    ? String.format(" | 窗口=%d(%s) | 等级=%d%s",
                             snap.announcedWindowLog(),
                             formatBytes(1L << snap.announcedWindowLog()),
-                            snap.codecConfig().compressionLevel())
+                            snap.codecConfig().compressionLevel(),
+                            cacheDetail)
                     : "";
             src.sendMessage(Component.text(String.format(
                     "协议=%s | 状态=%s | 子服=%s | caps=0x%02X%s",
@@ -303,14 +312,19 @@ public final class NetOptCommand implements SimpleCommand {
         long netoptCount = sessions.values().stream().filter(s -> s.state() == NetOptSession.State.ACTIVE).count();
         long vanillaCount = sessions.values().stream().filter(s -> s.state() == NetOptSession.State.VANILLA_FALLBACK).count();
         NetOptCodecConfig codec = config.codecConfig();
+        NetOptCodecConfig.SessionCacheConfig sc = codec.sessionCache();
+        String cacheInfo = sc.enabled()
+                ? String.format("启用(%d槽/%dMB)", sc.maxSlots(), sc.maxCacheBytes() / (1024 * 1024))
+                : "禁用";
         src.sendMessage(Component.text("=== 服务器整体 NetOpt 状态 ===", NamedTextColor.GOLD));
         src.sendMessage(Component.text(String.format(
-                "策略=%s | Zstd=%s | 窗口=%d(%s) | 等级=%d | 在线=%d (NETOPT=%d, VANILLA=%d)",
+                "策略=%s | Zstd=%s | 窗口=%d(%s) | 等级=%d | 缓存=%s | 在线=%d (NETOPT=%d, VANILLA=%d)",
                 config.policy(),
                 ZstdNativeAvailability.isAvailable() && codec.zstdEnabled() ? "启用" : "禁用",
                 codec.windowLog(),
                 formatBytes(1L << codec.windowLog()),
                 codec.compressionLevel(),
+                cacheInfo,
                 sessions.size(), netoptCount, vanillaCount
         ), NamedTextColor.AQUA));
         renderLiveWindows(src, aggregator.serverLiveSummary());
@@ -337,6 +351,13 @@ public final class NetOptCommand implements SimpleCommand {
                 ? String.format("压缩率 %.1f%% (省 %.1f%%)", snap.compressionRatioPct(), snap.savePct())
                 : "压缩率 N/A";
 
+        String cacheInfo = snap.s2cCacheHits() > 0
+                ? String.format(" | 缓存命中 %,d次/%s (%.1f%%)",
+                        snap.s2cCacheHits(),
+                        formatBytes(snap.s2cCacheHitBytes()),
+                        snap.s2cCacheHitRatePct())
+                : "";
+
         String line1 = String.format(
                 "• [%s] 流量 %s (原 %s, 下行 %s / 上行 %s) | 包数 %,d (下行 %,d / 上行 %,d%s)",
                 label,
@@ -350,12 +371,13 @@ public final class NetOptCommand implements SimpleCommand {
                 frameInfo
         );
         String line2 = String.format(
-                "   平均速率 %s (%.1f pkt/s) | 峰值速率 %s (%,d pkt/s) | %s",
+                "   平均速率 %s (%.1f pkt/s) | 峰值速率 %s (%,d pkt/s) | %s%s",
                 formatRate(snap.avgWireBytesPerSec()),
                 snap.avgPacketsPerSec(),
                 formatRate(snap.peakWireBytesPerSec()),
                 snap.peakPacketsPerSec(),
-                compInfo
+                compInfo,
+                cacheInfo
         );
         src.sendMessage(Component.text(line1, NamedTextColor.WHITE));
         src.sendMessage(Component.text(line2, NamedTextColor.GRAY));
@@ -381,7 +403,13 @@ public final class NetOptCommand implements SimpleCommand {
             String frameStr = r.s2cFrames() > 0
                     ? String.format(" | 均 %.1f 包/帧", r.avgPktsPerFrame())
                     : "";
-            String line = String.format("• %s [%s] | 下行 %s (原包%s, 较原包省%.1f%%) [%d包/%d帧%s]%s | 上行 %s [%d包]",
+            String cacheStr = ("NETOPT".equals(r.protocolMode()) || r.s2cCacheHits() > 0)
+                    ? String.format(" | 缓存命中 %,d次/%s (命中率 %.1f%%)",
+                            r.s2cCacheHits(),
+                            formatBytes(r.s2cCacheHitBytes()),
+                            r.s2cCacheHitRatePct())
+                    : "";
+            String line = String.format("• %s [%s] | 下行 %s (原包%s, 较原包省%.1f%%) [%d包/%d帧%s]%s%s | 上行 %s [%d包]",
                     r.label(),
                     r.protocolMode(),
                     formatBytes(r.s2cWire()),
@@ -390,6 +418,7 @@ public final class NetOptCommand implements SimpleCommand {
                     r.s2cPackets(),
                     r.s2cFrames(),
                     frameStr,
+                    cacheStr,
                     rateStr,
                     formatBytes(r.c2sWire()),
                     r.c2sPackets());

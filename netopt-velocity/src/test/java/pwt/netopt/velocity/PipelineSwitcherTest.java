@@ -14,7 +14,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
 import pwt.netopt.core.codec.NetOptBatchZstdEncoder;
 import pwt.netopt.core.codec.NetOptCodecConfig;
+import pwt.netopt.core.codec.NetOptFrameDecoder;
+import pwt.netopt.core.protocol.AckPayload;
+import pwt.netopt.core.protocol.NegotiatePayload;
 import pwt.netopt.core.protocol.NetOptConstants;
+import pwt.netopt.core.protocol.NetOptSignal;
 import pwt.netopt.core.protocol.VarIntCodec;
 import pwt.netopt.velocity.pipeline.NetOptPipelineSwitcher;
 import pwt.netopt.velocity.pipeline.NetOptSession;
@@ -338,6 +342,101 @@ class PipelineSwitcherTest {
             assertNotNull(failureRef.get(), "onFailure must receive the mid-switch exception");
             assertEquals(NetOptSession.State.DISCONNECTED, session.state());
             assertFalse(ch.isOpen(), "Channel must be closed after partial switch failure");
+        }
+    }
+
+    @Test
+    void sessionCacheNegotiationAndEndToEndStatsRecordTrueRawBytesAndCacheHits(@TempDir Path tempDir) throws Exception {
+        var logger = LoggerFactory.getLogger("test-cache-switch");
+        try (SqliteTrafficStorage storage = new SqliteTrafficStorage(tempDir, logger)) {
+            storage.init();
+            TrafficAggregator agg = new TrafficAggregator(storage, logger);
+            NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, true);
+
+            // 服务端配置 2048 槽 / 32 MB，客户端回报上限 512 槽 / 16 MB -> 最终交集 512 槽 / 16 MB
+            var serverCache = NetOptCodecConfig.SessionCacheConfig.of(2048, 32 * 1024 * 1024, 4096, 512 * 1024);
+            NetOptCodecConfig serverBase = NetOptCodecConfig.defaultS2c(true, true, serverCache);
+            NegotiatePayload neg = NegotiatePayload.create(
+                    serverBase.zstdEnabled(), serverBase.windowLog(), serverBase.maxBatchBytes(), serverBase.sessionCache());
+            NegotiatePayload decodedNeg = NegotiatePayload.fromBytes(neg.toBytes());
+
+            AckPayload ack = new AckPayload(NetOptConstants.PROTOCOL_VERSION, NetOptConstants.CAP_ALL, 512, 16 * 1024 * 1024);
+            AckPayload decodedAck = AckPayload.fromBytes(ack.toBytes());
+
+            byte negotiatedCaps = (byte) (decodedNeg.caps() & decodedAck.acceptedCaps());
+            var effectiveCache = decodedNeg.sessionCache()
+                    .intersectClientLimits(decodedAck.maxSlots(), decodedAck.maxCacheBytes());
+            assertTrue(effectiveCache.enabled());
+            assertEquals(512, effectiveCache.maxSlots());
+            assertEquals(16 * 1024 * 1024, effectiveCache.maxCacheBytes());
+
+            NetOptCodecConfig serverActive = serverBase.withNegotiated(
+                    negotiatedCaps, decodedNeg.windowLog(), decodedNeg.maxBatchBytes(), effectiveCache);
+            NetOptCodecConfig clientActive = NetOptCodecConfig.fromNegotiatedCaps(
+                    negotiatedCaps, decodedNeg.windowLog(), decodedNeg.maxBatchBytes(), effectiveCache);
+
+            NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "CachePlayer"));
+            session.setCurrentServerName("survival");
+            session.setAcceptedCaps(negotiatedCaps);
+            session.setNegotiatedSessionCache(effectiveCache);
+
+            EmbeddedChannel velocityCh = new EmbeddedChannel();
+            velocityCh.freezeTime();
+            velocityCh.pipeline().addLast("cipher-decoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("cipher-encoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("frame-decoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("frame-encoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("compression-decoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("compression-encoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("via-encoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("minecraft-encoder", new ChannelHandlerAdapter() {});
+
+            AtomicBoolean switched = new AtomicBoolean(false);
+            switcher.switchToNetOpt(velocityCh, session, serverActive, () -> switched.set(true));
+            velocityCh.runPendingTasks();
+            assertTrue(switched.get());
+            assertEquals(NetOptSession.State.ACTIVE, session.state());
+            assertTrue(session.activeEncoder().isSessionCacheEnabled());
+
+            EmbeddedChannel clientCh = new EmbeddedChannel(new NetOptFrameDecoder(clientActive, false));
+            try {
+                byte[] chunk16k = new byte[16 * 1024];
+                byte[] chunk80k = new byte[80 * 1024];
+                java.util.Random rng = new java.util.Random(4242L);
+                rng.nextBytes(chunk16k);
+                rng.nextBytes(chunk80k);
+
+                // 发送两次 16KB + 两次 80KB（后两次均应命中 S2C 会话缓存）
+                for (byte[] pkt : List.of(chunk16k, chunk16k, chunk80k, chunk80k)) {
+                    velocityCh.writeOneOutbound(Unpooled.wrappedBuffer(pkt));
+                    velocityCh.writeOutbound(NetOptSignal.FLUSH_NOW);
+                    ByteBuf wire;
+                    while ((wire = velocityCh.readOutbound()) != null) {
+                        clientCh.writeInbound(wire);
+                    }
+                    ByteBuf restored = clientCh.readInbound();
+                    assertNotNull(restored);
+                    byte[] actual = new byte[restored.readableBytes()];
+                    restored.readBytes(actual);
+                    restored.release();
+                    assertArrayEquals(pkt, actual);
+                }
+
+                agg.flushToDatabase();
+                List<SqliteTrafficStorage.ModeSummaryRow> rows = storage.queryModeComparison("survival", 0);
+                assertEquals(1, rows.size());
+                SqliteTrafficStorage.ModeSummaryRow row = rows.getFirst();
+                long expectedRaw = 2L * chunk16k.length + 2L * chunk80k.length;
+                assertEquals(expectedRaw, row.s2cRaw(), "s2c_raw must count full original packet bytes");
+                assertEquals(4, row.s2cPackets());
+                assertEquals(2, row.s2cCacheHits());
+                assertEquals((long) chunk16k.length + chunk80k.length, row.s2cCacheHitBytes());
+                assertEquals(50.0, row.s2cCacheHitRatePct(), 0.01);
+                assertTrue(row.s2cWire() < expectedRaw);
+            } finally {
+                velocityCh.finishAndReleaseAll();
+                clientCh.finishAndReleaseAll();
+            }
         }
     }
 }

@@ -15,7 +15,7 @@ import java.util.function.LongSupplier;
  * 线程安全、低竞争的内存流量聚合器：
  * <ul>
  *   <li>小时级聚合批量刷新至 {@link SqliteTrafficStorage}；</li>
- *   <li>内置服务器整体与玩家级的 {@link RollingTrafficWindow}，支持实时查询 {@code 1m / 5m / 1h} 流量消耗、包数、平均速率、峰值速率与压缩率。</li>
+ *   <li>内置服务器整体与玩家级的 {@link RollingTrafficWindow}，支持实时查询 {@code 1m / 5m / 1h} 流量消耗、包数、平均速率、峰值速率、压缩率与 S2C 缓存命中率。</li>
  * </ul>
  */
 public final class TrafficAggregator {
@@ -70,6 +70,25 @@ public final class TrafficAggregator {
         }
     }
 
+    public void recordS2cCacheHit(String serverName, String playerUuid, String playerName,
+                                  String protocolMode, long rawBytes) {
+        if (rawBytes <= 0) {
+            return;
+        }
+        long nowSec = clockSeconds.getAsLong();
+        TrafficKey key = new TrafficKey(nowHourTs(nowSec), safe(serverName), playerUuid, protocolMode);
+        TrafficCounters c = trafficMap.computeIfAbsent(key, k -> new TrafficCounters(playerName));
+        c.playerName = playerName;
+        c.s2cCacheHits.increment();
+        c.s2cCacheHitBytes.add(rawBytes);
+
+        serverWindow.recordS2cCacheHit(nowSec, rawBytes);
+        if (playerUuid != null && !playerUuid.isBlank()) {
+            playerWindows.computeIfAbsent(playerUuid, k -> new RollingTrafficWindow())
+                    .recordS2cCacheHit(nowSec, rawBytes);
+        }
+    }
+
     public void recordC2s(String serverName, String playerUuid, String playerName,
                           String protocolMode, long rawBytes, long wireBytes, int packets) {
         long nowSec = clockSeconds.getAsLong();
@@ -116,9 +135,9 @@ public final class TrafficAggregator {
         RollingTrafficWindow w = playerUuid != null ? playerWindows.get(playerUuid) : null;
         if (w == null) {
             return new LiveWindowSummary(
-                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_1M_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_5M_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_1H_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_1M_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_5M_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                    new RollingTrafficWindow.WindowSnapshot(RollingTrafficWindow.WINDOW_1H_SECONDS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
             );
         }
         return new LiveWindowSummary(
@@ -141,10 +160,13 @@ public final class TrafficAggregator {
             long s2cWire = c.s2cWire.sumThenReset();
             long s2cPkts = c.s2cPackets.sumThenReset();
             long s2cFrames = c.s2cFrames.sumThenReset();
+            long s2cCacheHits = c.s2cCacheHits.sumThenReset();
+            long s2cCacheHitBytes = c.s2cCacheHitBytes.sumThenReset();
             long c2sRaw = c.c2sRaw.sumThenReset();
             long c2sWire = c.c2sWire.sumThenReset();
             long c2sPkts = c.c2sPackets.sumThenReset();
-            if (s2cRaw == 0 && s2cWire == 0 && s2cPkts == 0 && c2sRaw == 0 && c2sWire == 0 && c2sPkts == 0) {
+            if (s2cRaw == 0 && s2cWire == 0 && s2cPkts == 0 && s2cCacheHits == 0 && s2cCacheHitBytes == 0
+                    && c2sRaw == 0 && c2sWire == 0 && c2sPkts == 0) {
                 if (k.hourTs() < curHour) {
                     trafficMap.remove(k, c);
                 }
@@ -152,7 +174,9 @@ public final class TrafficAggregator {
             }
             trafficRows.add(new SqliteTrafficStorage.TrafficRow(
                     k.hourTs(), k.serverName(), k.playerUuid(), k.protocolMode(), c.playerName,
-                    s2cRaw, s2cWire, s2cPkts, s2cFrames, c2sRaw, c2sWire, c2sPkts
+                    s2cRaw, s2cWire, s2cPkts, s2cFrames,
+                    s2cCacheHits, s2cCacheHitBytes,
+                    c2sRaw, c2sWire, c2sPkts
             ));
         }
 
@@ -205,6 +229,8 @@ public final class TrafficAggregator {
         final LongAdder s2cWire = new LongAdder();
         final LongAdder s2cPackets = new LongAdder();
         final LongAdder s2cFrames = new LongAdder();
+        final LongAdder s2cCacheHits = new LongAdder();
+        final LongAdder s2cCacheHitBytes = new LongAdder();
         final LongAdder c2sRaw = new LongAdder();
         final LongAdder c2sWire = new LongAdder();
         final LongAdder c2sPackets = new LongAdder();

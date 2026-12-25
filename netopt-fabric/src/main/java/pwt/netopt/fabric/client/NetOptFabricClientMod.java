@@ -15,6 +15,7 @@ import pwt.netopt.core.protocol.AckPayload;
 import pwt.netopt.core.protocol.NegotiatePayload;
 import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.fabric.NetOptFabricMod;
+import pwt.netopt.fabric.config.NetOptFabricConfig;
 import pwt.netopt.fabric.network.ConnectionDuck;
 import pwt.netopt.fabric.network.NetOptPayloads;
 import pwt.netopt.fabric.network.NetOptPipelineHelper;
@@ -26,8 +27,10 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code pwt-netopt} Fabric 客户端入口。
  * <ul>
  *   <li>严格被动协商：未收到服务端 {@code negotiate_v1} 前绝不修改 Netty Pipeline，100% 原版 Fallback；</li>
- *   <li>{@code zstd-jni} 不可用时自动清除 {@code CAP_ZSTD_STREAM} 位并降级为 {@code batch-only}，绝不崩溃；</li>
- *   <li>收到 {@code switch_v1} 后先写出 {@code switch_ready_v1}（仍为原版帧），在其 {@link ChannelFutureListener}（EventLoop 线程）中原子替换 Pipeline。</li>
+ *   <li>{@code zstd-jni} 不可用时自动清除 {@code CAP_ZSTD_STREAM} 位并由服务端决定回退策略，绝不崩溃；</li>
+ *   <li>支持 v2 S2C 会话内大包缓存协商：向服务端上报客户端 {@code [cache]} 上限并取双方 {@code min}；</li>
+ *   <li>收到 {@code switch_v1} 后先写出 {@code switch_ready_v1}（仍为原版帧），在其 {@link ChannelFutureListener}（EventLoop 线程）中原子替换/重建 Pipeline；</li>
+ *   <li>Velocity 跨服切换仅走 {@code FLAG_RESET_DICT} 保留缓存，重新进入 {@code CONFIGURATION} 完整重协商或 {@code DISCONNECT} 时重建/清理。</li>
  * </ul>
  */
 public final class NetOptFabricClientMod implements ClientModInitializer {
@@ -48,11 +51,32 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
                 pending.set(null);
                 return;
             }
-            byte localCaps = zstdOk ? NetOptConstants.CAP_ALL : NetOptConstants.CAP_BATCH_FRAME;
+
+            NetOptFabricConfig cfg = NetOptFabricMod.getConfig();
+            boolean cacheEnabled = cfg == null || cfg.cacheEnabled();
+            int clientMaxSlots = cfg != null ? cfg.cacheMaxSlots() : NetOptConstants.DEFAULT_CACHE_MAX_SLOTS;
+            int clientMaxCacheBytes = cfg != null ? cfg.cacheMaxBytes() : NetOptConstants.DEFAULT_CACHE_MAX_BYTES;
+
+            byte localCaps = NetOptConstants.CAP_BATCH_FRAME;
+            if (zstdOk) {
+                localCaps |= NetOptConstants.CAP_ZSTD_STREAM;
+            }
+
+            NetOptCodecConfig.SessionCacheConfig negotiatedCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
+            if (cacheEnabled && serverNeg.supportsSessionCache()) {
+                negotiatedCache = serverNeg.sessionCache().intersectClientLimits(clientMaxSlots, clientMaxCacheBytes);
+                if (negotiatedCache.enabled()) {
+                    localCaps |= NetOptConstants.CAP_SESSION_CACHE;
+                }
+            }
+
             byte acceptedCaps = (byte) (serverNeg.caps() & localCaps);
-            if (acceptedCaps == 0) {
+            if ((acceptedCaps & (NetOptConstants.CAP_ZSTD_STREAM | NetOptConstants.CAP_BATCH_FRAME)) == 0) {
                 pending.set(null);
                 return;
+            }
+            if ((acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) == 0) {
+                negotiatedCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
             }
 
             Connection conn = extractConnection(context.packetListener());
@@ -60,11 +84,19 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
                 conn = extractConnection(context.client().getConnection());
             }
             Channel ch = (conn instanceof ConnectionDuck duck) ? duck.netopt$getChannel() : null;
-            pending.set(new PendingNegotiation(acceptedCaps, serverNeg.windowLog(), serverNeg.maxBatchBytes(), ch, conn));
+            pending.set(new PendingNegotiation(
+                    acceptedCaps,
+                    serverNeg.windowLog(),
+                    serverNeg.maxBatchBytes(),
+                    negotiatedCache,
+                    ch,
+                    conn
+            ));
 
-            context.responseSender().sendPacket(
-                    new NetOptPayloads.AckCustomPayload(new AckPayload(NetOptConstants.PROTOCOL_VERSION, acceptedCaps))
-            );
+            AckPayload ack = negotiatedCache.enabled()
+                    ? new AckPayload(NetOptConstants.PROTOCOL_VERSION, acceptedCaps, clientMaxSlots, clientMaxCacheBytes)
+                    : new AckPayload(NetOptConstants.PROTOCOL_VERSION, acceptedCaps);
+            context.responseSender().sendPacket(new NetOptPayloads.AckCustomPayload(ack));
         });
 
         ClientConfigurationNetworking.registerGlobalReceiver(NetOptPayloads.SWITCH_TYPE, (msg, context) -> {
@@ -74,10 +106,10 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
             }
             Channel ch = neg.channel;
             NetOptCodecConfig codecConfig = NetOptCodecConfig.fromNegotiatedCaps(
-                    neg.acceptedCaps, neg.windowLog, neg.maxBatchBytes);
+                    neg.acceptedCaps, neg.windowLog, neg.maxBatchBytes, neg.sessionCache);
             boolean debug = NetOptFabricMod.getConfig() != null && NetOptFabricMod.getConfig().debugPipeline();
 
-            // 严禁提前修改 Pipeline：先用原版帧写出 switch_ready_v1，待写出完成回调（EventLoop）再原子切换
+            // 严禁提前修改 Pipeline：先用原版帧写出 switch_ready_v1，待写出完成回调（EventLoop）再原子切换/重建
             context.responseSender().sendPacket(
                     NetOptPayloads.SwitchReadyCustomPayload.INSTANCE,
                     (ChannelFutureListener) future -> {
@@ -97,8 +129,27 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
         });
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> pending.set(null));
-        ClientConfigurationConnectionEvents.DISCONNECT.register((handler, client) -> pending.set(null));
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> pending.set(null));
+        ClientConfigurationConnectionEvents.DISCONNECT.register((handler, client) ->
+                cleanupOnDisconnect(handler, client.getConnection()));
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) ->
+                cleanupOnDisconnect(handler, client.getConnection()));
+    }
+
+    private void cleanupOnDisconnect(Object handler, Object fallbackConn) {
+        PendingNegotiation prev = pending.getAndSet(null);
+        Channel ch = prev != null ? prev.channel : null;
+        if (ch == null) {
+            Connection conn = extractConnection(handler);
+            if (conn == null) {
+                conn = extractConnection(fallbackConn);
+            }
+            if (conn instanceof ConnectionDuck duck) {
+                ch = duck.netopt$getChannel();
+            }
+        }
+        if (ch != null) {
+            NetOptPipelineHelper.clearClientSessionCache(ch);
+        }
     }
 
     private static Connection extractConnection(Object handler) {
@@ -128,6 +179,7 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
             byte acceptedCaps,
             byte windowLog,
             int maxBatchBytes,
+            NetOptCodecConfig.SessionCacheConfig sessionCache,
             Channel channel,
             Connection connection
     ) {}

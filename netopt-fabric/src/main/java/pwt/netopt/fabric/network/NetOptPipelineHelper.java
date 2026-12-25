@@ -1,6 +1,7 @@
 package pwt.netopt.fabric.network;
 
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelPipeline;
 import net.minecraft.network.HandlerNames;
 import org.slf4j.Logger;
@@ -24,8 +25,11 @@ public final class NetOptPipelineHelper {
     }
 
     /**
-     * 客户端原子切换：S2C 使用 {@link NetOptFrameDecoder}（解压+拆批），
+     * 客户端原子切换或重协商重建：S2C 使用 {@link NetOptFrameDecoder}（解压 + 拆批 + 可选会话大包缓存），
      * C2S 使用 {@link NetOptSingleFrameEncoder}（单包零合批直通，&lt;256B 免压）。
+     * <p>
+     * 若目标 Pipeline 已经安装过 NetOpt 传输层（例如重新进入 {@code CONFIGURATION} 触发完整重协商），
+     * 会原子 {@code replace} 旧 Handler，从而自动触发旧解码器的 {@code handlerRemoved0} 清理旧缓存与原生上下文。
      */
     public static void switchClientPipeline(Channel channel, NetOptCodecConfig config, boolean debugPipeline) {
         if (channel == null || !channel.isActive()) {
@@ -36,16 +40,18 @@ public final class NetOptPipelineHelper {
                 return;
             }
             ChannelPipeline pipeline = channel.pipeline();
-            if (pipeline.get(NetOptConstants.HANDLER_FRAME_DECODER) != null) {
-                return;
+            NetOptFrameDecoder decoder = new NetOptFrameDecoder(config, false);
+            NetOptSingleFrameEncoder encoder = new NetOptSingleFrameEncoder(config, true);
+            if (pipeline.get(NetOptConstants.HANDLER_FRAME_DECODER) != null
+                    || pipeline.get(NetOptConstants.HANDLER_FRAME_ENCODER) != null) {
+                replaceOrInstall(pipeline, decoder, encoder);
+            } else {
+                installTransportHandlers(pipeline, decoder, encoder);
             }
-            installTransportHandlers(
-                    pipeline,
-                    new NetOptFrameDecoder(config, false),
-                    new NetOptSingleFrameEncoder(config, true)
-            );
             if (debugPipeline) {
-                LOGGER.info("[pwt-netopt Debug] 客户端 Pipeline 已切换: {}", pipeline.names());
+                NetOptCodecConfig.SessionCacheConfig sc = config.sessionCache();
+                LOGGER.info("[pwt-netopt Debug] 客户端 Pipeline 已切换 (sessionCache={}, slots={}, maxMB={}): {}",
+                        sc.enabled(), sc.maxSlots(), sc.maxCacheBytes() / (1024 * 1024), pipeline.names());
             }
         };
         if (channel.eventLoop().inEventLoop()) {
@@ -56,8 +62,32 @@ public final class NetOptPipelineHelper {
     }
 
     /**
-     * 服务端（STANDALONE 直连模式）原子切换：C2S 使用 {@link NetOptFrameDecoder}，
-     * S2C 使用 {@link NetOptBatchZstdEncoder}（微批合帧 + 流式 Zstd）。
+     * 在客户端断线时主动调度 EventLoop 清理 {@link NetOptFrameDecoder} 持有的会话大包缓存数组。
+     */
+    public static void clearClientSessionCache(Channel channel) {
+        if (channel == null) {
+            return;
+        }
+        Runnable task = () -> {
+            ChannelHandler handler = channel.pipeline().get(NetOptConstants.HANDLER_FRAME_DECODER);
+            if (handler instanceof NetOptFrameDecoder decoder) {
+                decoder.clearSessionCache();
+            }
+        };
+        if (channel.eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            try {
+                channel.eventLoop().execute(task);
+            } catch (Throwable ignored) {
+                // EventLoop 已关闭时 channelInactive / handlerRemoved0 已负责释放
+            }
+        }
+    }
+
+    /**
+     * 服务端（STANDALONE 直连模式）原子切换或重协商重建：C2S 使用 {@link NetOptFrameDecoder}，
+     * S2C 使用 {@link NetOptBatchZstdEncoder}（微批合帧 + 流式 Zstd + 可选会话大包缓存）。
      */
     public static NetOptBatchZstdEncoder switchServerPipeline(Channel channel, NetOptCodecConfig config, boolean debugPipeline) {
         if (channel == null || !channel.isActive()) {
@@ -66,19 +96,21 @@ public final class NetOptPipelineHelper {
         NetOptBatchZstdEncoder encoder = new NetOptBatchZstdEncoder(config);
         Runnable task = () -> {
             if (!channel.isActive()) {
+                encoder.close();
                 return;
             }
             ChannelPipeline pipeline = channel.pipeline();
-            if (pipeline.get(NetOptConstants.HANDLER_FRAME_DECODER) != null) {
-                return;
+            NetOptFrameDecoder decoder = new NetOptFrameDecoder(config, true);
+            if (pipeline.get(NetOptConstants.HANDLER_FRAME_DECODER) != null
+                    || pipeline.get(NetOptConstants.HANDLER_FRAME_ENCODER) != null) {
+                replaceOrInstall(pipeline, decoder, encoder);
+            } else {
+                installTransportHandlers(pipeline, decoder, encoder);
             }
-            installTransportHandlers(
-                    pipeline,
-                    new NetOptFrameDecoder(config, true),
-                    encoder
-            );
             if (debugPipeline) {
-                LOGGER.info("[pwt-netopt Debug] 服务端(STANDALONE) Pipeline 已切换: {}", pipeline.names());
+                NetOptCodecConfig.SessionCacheConfig sc = config.sessionCache();
+                LOGGER.info("[pwt-netopt Debug] 服务端(STANDALONE) Pipeline 已切换 (sessionCache={}, slots={}, maxMB={}): {}",
+                        sc.enabled(), sc.maxSlots(), sc.maxCacheBytes() / (1024 * 1024), pipeline.names());
             }
         };
         if (channel.eventLoop().inEventLoop()) {
@@ -89,9 +121,38 @@ public final class NetOptPipelineHelper {
         return encoder;
     }
 
+    private static void replaceOrInstall(ChannelPipeline pipeline,
+                                         NetOptFrameDecoder decoder,
+                                         ChannelHandler encoder) {
+        if (pipeline.get(NetOptConstants.HANDLER_FRAME_DECODER) != null) {
+            pipeline.replace(NetOptConstants.HANDLER_FRAME_DECODER, NetOptConstants.HANDLER_FRAME_DECODER, decoder);
+        } else {
+            installDecoderOnly(pipeline, decoder);
+        }
+        if (pipeline.get(NetOptConstants.HANDLER_FRAME_ENCODER) != null) {
+            pipeline.replace(NetOptConstants.HANDLER_FRAME_ENCODER, NetOptConstants.HANDLER_FRAME_ENCODER, encoder);
+        } else {
+            installEncoderOnly(pipeline, encoder);
+        }
+        removeIfPresent(pipeline, HandlerNames.SPLITTER);
+        removeIfPresent(pipeline, HandlerNames.DECOMPRESS);
+        removeIfPresent(pipeline, HandlerNames.COMPRESS);
+        removeIfPresent(pipeline, HandlerNames.PREPENDER);
+    }
+
     private static void installTransportHandlers(ChannelPipeline pipeline,
                                                  NetOptFrameDecoder decoder,
-                                                 io.netty.channel.ChannelHandler encoder) {
+                                                 ChannelHandler encoder) {
+        installDecoderOnly(pipeline, decoder);
+        installEncoderOnly(pipeline, encoder);
+
+        removeIfPresent(pipeline, HandlerNames.SPLITTER);
+        removeIfPresent(pipeline, HandlerNames.DECOMPRESS);
+        removeIfPresent(pipeline, HandlerNames.COMPRESS);
+        removeIfPresent(pipeline, HandlerNames.PREPENDER);
+    }
+
+    private static void installDecoderOnly(ChannelPipeline pipeline, NetOptFrameDecoder decoder) {
         // 入站解码器：严格置于 decrypt 内侧、via-decoder / decoder 外侧
         if (pipeline.get(HandlerNames.SPLITTER) != null) {
             pipeline.addAfter(HandlerNames.SPLITTER, NetOptConstants.HANDLER_FRAME_DECODER, decoder);
@@ -104,7 +165,9 @@ public final class NetOptPipelineHelper {
         } else {
             pipeline.addFirst(NetOptConstants.HANDLER_FRAME_DECODER, decoder);
         }
+    }
 
+    private static void installEncoderOnly(ChannelPipeline pipeline, ChannelHandler encoder) {
         // 出站编码器：严格置于 encrypt 内侧（明文侧）、via-encoder / encoder 外侧，绝不能放在 encrypt 外侧
         if (pipeline.get(HandlerNames.PREPENDER) != null) {
             pipeline.addAfter(HandlerNames.PREPENDER, NetOptConstants.HANDLER_FRAME_ENCODER, encoder);
@@ -117,11 +180,6 @@ public final class NetOptPipelineHelper {
         } else {
             pipeline.addAfter(NetOptConstants.HANDLER_FRAME_DECODER, NetOptConstants.HANDLER_FRAME_ENCODER, encoder);
         }
-
-        removeIfPresent(pipeline, HandlerNames.SPLITTER);
-        removeIfPresent(pipeline, HandlerNames.DECOMPRESS);
-        removeIfPresent(pipeline, HandlerNames.COMPRESS);
-        removeIfPresent(pipeline, HandlerNames.PREPENDER);
     }
 
     private static void removeIfPresent(ChannelPipeline pipeline, String name) {

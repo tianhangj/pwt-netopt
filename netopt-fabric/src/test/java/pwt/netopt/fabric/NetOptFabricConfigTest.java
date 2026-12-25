@@ -29,6 +29,14 @@ class NetOptFabricConfigTest {
         assertEquals(20, cfg.codecConfig().windowLog());
         assertEquals(3, cfg.codecConfig().compressionLevel());
 
+        assertTrue(cfg.cacheEnabled());
+        assertEquals(2048, cfg.cacheMaxSlots());
+        assertEquals(32 * 1024 * 1024, cfg.cacheMaxBytes());
+        assertEquals(32, cfg.cacheMaxMb());
+        assertTrue(cfg.codecConfig().sessionCache().enabled());
+        assertEquals(2048, cfg.codecConfig().sessionCache().maxSlots());
+        assertEquals(32 * 1024 * 1024, cfg.codecConfig().sessionCache().maxCacheBytes());
+
         // 确认默认生成的 TOML 模板包含新参数与新默认值
         String tomlText = Files.readString(tempDir.resolve("pwt-netopt.toml"));
         assertTrue(tomlText.contains("send-mode = \"FLUSH_CONSOLIDATION\""));
@@ -38,6 +46,9 @@ class NetOptFabricConfigTest {
         assertTrue(tomlText.contains("broadcast-cache-max-bytes = 16777216"));
         assertTrue(tomlText.contains("window-log = 20"));
         assertTrue(tomlText.contains("level = 3"));
+        assertTrue(tomlText.contains("[cache]"));
+        assertTrue(tomlText.contains("max-slots = 2048"));
+        assertTrue(tomlText.contains("max-cache-mb = 32"));
     }
 
     @Test
@@ -55,6 +66,11 @@ class NetOptFabricConfigTest {
                 [compression]
                 window-log = 25
                 level = 3
+
+                [cache]
+                enabled = true
+                max-slots = 1024
+                max-cache-mb = 16
                 """);
         NetOptFabricConfig asyncCfg = new NetOptFabricConfig(asyncDir);
         asyncCfg.load();
@@ -65,6 +81,9 @@ class NetOptFabricConfigTest {
         assertEquals(512, asyncCfg.broadcastCacheMaxEntries());
         assertEquals(2097152, asyncCfg.broadcastCacheMaxBytes());
         assertEquals(22, asyncCfg.codecConfig().windowLog(), "window-log must clamp at max 22");
+        assertTrue(asyncCfg.cacheEnabled());
+        assertEquals(1024, asyncCfg.cacheMaxSlots());
+        assertEquals(16 * 1024 * 1024, asyncCfg.cacheMaxBytes());
 
         Path vanillaDir = tempDir.resolve("vanilla");
         Files.createDirectories(vanillaDir);
@@ -74,11 +93,16 @@ class NetOptFabricConfigTest {
 
                 [compression]
                 window-log = 8
+
+                [cache]
+                enabled = false
                 """);
         NetOptFabricConfig vanillaCfg = new NetOptFabricConfig(vanillaDir);
         vanillaCfg.load();
         assertEquals(NetOptFabricConfig.SendMode.VANILLA, vanillaCfg.sendMode());
         assertFalse(vanillaCfg.asyncSendEnabled());
         assertEquals(10, vanillaCfg.codecConfig().windowLog(), "window-log must clamp at min 10");
+        assertFalse(vanillaCfg.cacheEnabled());
+        assertFalse(vanillaCfg.codecConfig().sessionCache().enabled());
     }
 }

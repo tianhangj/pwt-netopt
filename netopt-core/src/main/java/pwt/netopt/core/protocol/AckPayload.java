@@ -5,9 +5,37 @@ import io.netty.buffer.Unpooled;
 
 /**
  * {@code pwt_netopt:ack_v1} (C2S) 协商应答载荷：
- * {@code VarInt protoVer + byte acceptedCaps}
+ * <pre>
+ * v1 基础前缀：VarInt protoVer + byte acceptedCaps
+ * v2 可选尾部（仅当 (acceptedCaps & CAP_SESSION_CACHE) != 0 且客户端显式上报上限时追加）：
+ *   VarInt maxSlots + VarInt maxCacheBytes
+ * </pre>
+ * 当 {@code maxSlots == 0} 或 {@code maxCacheBytes == 0} 时表示客户端接受服务端下发的对应默认值。
  */
-public record AckPayload(int protocolVersion, byte acceptedCaps) {
+public record AckPayload(
+        int protocolVersion,
+        byte acceptedCaps,
+        int maxSlots,
+        int maxCacheBytes
+) {
+    public AckPayload(int protocolVersion, byte acceptedCaps) {
+        this(protocolVersion, acceptedCaps, 0, 0);
+    }
+
+    public AckPayload {
+        if ((acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) == 0) {
+            maxSlots = 0;
+            maxCacheBytes = 0;
+        } else {
+            if (maxSlots < 0 || maxSlots > NetOptConstants.MAX_CACHE_SLOTS) {
+                throw new IllegalArgumentException("Invalid AckPayload maxSlots: " + maxSlots);
+            }
+            if (maxCacheBytes < 0 || maxCacheBytes > NetOptConstants.MAX_CACHE_BYTES) {
+                throw new IllegalArgumentException("Invalid AckPayload maxCacheBytes: " + maxCacheBytes);
+            }
+        }
+    }
+
     public boolean supportsZstd() {
         return (acceptedCaps & NetOptConstants.CAP_ZSTD_STREAM) != 0;
     }
@@ -16,9 +44,21 @@ public record AckPayload(int protocolVersion, byte acceptedCaps) {
         return (acceptedCaps & NetOptConstants.CAP_BATCH_FRAME) != 0;
     }
 
+    public boolean supportsSessionCache() {
+        return (acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0;
+    }
+
+    public boolean hasExplicitCacheLimits() {
+        return supportsSessionCache() && (maxSlots > 0 || maxCacheBytes > 0);
+    }
+
     public void encode(ByteBuf out) {
         VarIntCodec.write(out, protocolVersion);
         out.writeByte(acceptedCaps);
+        if ((acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0 && (maxSlots > 0 || maxCacheBytes > 0)) {
+            VarIntCodec.write(out, maxSlots);
+            VarIntCodec.write(out, maxCacheBytes);
+        }
     }
 
     public static AckPayload decode(ByteBuf in) {
@@ -27,11 +67,20 @@ public record AckPayload(int protocolVersion, byte acceptedCaps) {
             throw new IllegalArgumentException("Truncated AckPayload");
         }
         byte acceptedCaps = in.readByte();
-        return new AckPayload(protoVer, acceptedCaps);
+        int maxSlots = 0;
+        int maxCacheBytes = 0;
+        if ((acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0 && in.isReadable()) {
+            maxSlots = VarIntCodec.read(in);
+            if (!in.isReadable()) {
+                throw new IllegalArgumentException("Truncated AckPayload cache limits");
+            }
+            maxCacheBytes = VarIntCodec.read(in);
+        }
+        return new AckPayload(protoVer, acceptedCaps, maxSlots, maxCacheBytes);
     }
 
     public byte[] toBytes() {
-        ByteBuf buf = Unpooled.buffer(6);
+        ByteBuf buf = Unpooled.buffer(16);
         try {
             encode(buf);
             byte[] bytes = new byte[buf.readableBytes()];

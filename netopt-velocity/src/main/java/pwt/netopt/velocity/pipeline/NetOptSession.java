@@ -35,8 +35,30 @@ public final class NetOptSession {
             NetOptCodecConfig codecConfig,
             byte announcedCaps,
             byte announcedWindowLog,
-            int announcedMaxBatchBytes
-    ) {}
+            int announcedMaxBatchBytes,
+            NetOptCodecConfig.SessionCacheConfig announcedSessionCache
+    ) {
+        public NegotiationSnapshot(
+                NetOptCodecConfig codecConfig,
+                byte announcedCaps,
+                byte announcedWindowLog,
+                int announcedMaxBatchBytes
+        ) {
+            this(
+                    codecConfig,
+                    announcedCaps,
+                    announcedWindowLog,
+                    announcedMaxBatchBytes,
+                    codecConfig != null ? codecConfig.sessionCache() : NetOptCodecConfig.SessionCacheConfig.DISABLED
+            );
+        }
+
+        public NegotiationSnapshot {
+            if (announcedSessionCache == null) {
+                announcedSessionCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
+            }
+        }
+    }
 
     private final Player player;
     private final UUID uuid;
@@ -44,6 +66,8 @@ public final class NetOptSession {
     private final AtomicReference<State> state = new AtomicReference<>(State.NEW);
     private volatile String currentServerName = "unknown";
     private volatile byte acceptedCaps;
+    private volatile NetOptCodecConfig.SessionCacheConfig negotiatedSessionCache =
+            NetOptCodecConfig.SessionCacheConfig.DISABLED;
     private volatile NegotiationSnapshot negotiationSnapshot;
     private volatile NetOptBatchZstdEncoder activeEncoder;
     private volatile Channel clientChannel;
@@ -102,6 +126,16 @@ public final class NetOptSession {
 
     public void setAcceptedCaps(byte acceptedCaps) {
         this.acceptedCaps = acceptedCaps;
+    }
+
+    public NetOptCodecConfig.SessionCacheConfig negotiatedSessionCache() {
+        return negotiatedSessionCache;
+    }
+
+    public void setNegotiatedSessionCache(NetOptCodecConfig.SessionCacheConfig negotiatedSessionCache) {
+        this.negotiatedSessionCache = negotiatedSessionCache != null
+                ? negotiatedSessionCache
+                : NetOptCodecConfig.SessionCacheConfig.DISABLED;
     }
 
     public NegotiationSnapshot negotiationSnapshot() {
@@ -187,6 +221,7 @@ public final class NetOptSession {
         state.set(State.DISCONNECTED);
         completeNegotiation();
         this.negotiationSnapshot = null;
+        this.negotiatedSessionCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
         this.activeEncoder = null;
         this.backendChannel = null;
         this.clientChannel = null;

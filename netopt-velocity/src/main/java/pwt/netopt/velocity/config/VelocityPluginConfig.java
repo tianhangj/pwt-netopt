@@ -57,6 +57,14 @@ public final class VelocityPluginConfig {
             max-frame-bytes = 8388608
             max-decompressed-bytes = 16777216
 
+            [cache]
+            # S2C 会话内非对称单端 LRU 大包缓存（仅 Velocity 存元数据，客户端零哈希按 slotId 存取）
+            enabled = true
+            max-slots = 2048
+            max-cache-mb = 32
+            min-entry-bytes = 4096
+            max-entry-bytes = 524288
+
             [stats]
             flush-interval-seconds = 60
             retention-days = 30
@@ -123,6 +131,16 @@ public final class VelocityPluginConfig {
         int maxFrameBytes = clamp(toml.getInt("compression.max-frame-bytes", NetOptConstants.DEFAULT_MAX_FRAME_BYTES), 65536, 32 * 1024 * 1024);
         int maxDecompressedBytes = clamp(toml.getInt("compression.max-decompressed-bytes", NetOptConstants.DEFAULT_MAX_DECOMPRESSED_BYTES), 65536, 64 * 1024 * 1024);
 
+        boolean cacheEnabled = toml.getBoolean("cache.enabled", true);
+        int cacheMaxSlots = clamp(toml.getInt("cache.max-slots", NetOptConstants.DEFAULT_CACHE_MAX_SLOTS), 1, NetOptConstants.MAX_CACHE_SLOTS);
+        int cacheMaxMb = clamp(toml.getInt("cache.max-cache-mb", NetOptConstants.DEFAULT_CACHE_MAX_BYTES / (1024 * 1024)), 1, 256);
+        int cacheMaxBytes = cacheMaxMb * 1024 * 1024;
+        int cacheMinEntry = clamp(toml.getInt("cache.min-entry-bytes", NetOptConstants.DEFAULT_CACHE_MIN_ENTRY_BYTES), 64, Math.min(cacheMaxBytes, maxFrameBytes));
+        int cacheMaxEntry = clamp(toml.getInt("cache.max-entry-bytes", NetOptConstants.DEFAULT_CACHE_MAX_ENTRY_BYTES), cacheMinEntry, Math.min(cacheMaxBytes, maxFrameBytes));
+        NetOptCodecConfig.SessionCacheConfig sessionCache = cacheEnabled
+                ? NetOptCodecConfig.SessionCacheConfig.of(cacheMaxSlots, cacheMaxBytes, cacheMinEntry, cacheMaxEntry)
+                : NetOptCodecConfig.SessionCacheConfig.DISABLED;
+
         this.codecConfig = new NetOptCodecConfig(
                 zstdEnabled,
                 true,
@@ -137,7 +155,8 @@ public final class VelocityPluginConfig {
                 NetOptConstants.DEFAULT_ADAPTIVE_FAST_WATERMARK_BYTES,
                 maxFrameBytes,
                 maxDecompressedBytes,
-                flushOnChannelFlush
+                flushOnChannelFlush,
+                sessionCache
         );
 
         this.statsFlushIntervalSeconds = clamp(toml.getInt("stats.flush-interval-seconds", 60), 5, 3600);

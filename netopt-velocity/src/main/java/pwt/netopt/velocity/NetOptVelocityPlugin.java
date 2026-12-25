@@ -132,13 +132,17 @@ public final class NetOptVelocityPlugin {
                 .repeat(5, TimeUnit.SECONDS)
                 .schedule();
 
-        logger.info("[pwt-netopt] 已启动 (policy={}, zstd={}, pingProbe={}, flushOnChannelFlush={}, backendReadCompleteFlush={}, flushIntervalMs={})",
+        NetOptCodecConfig.SessionCacheConfig cacheCfg = config.codecConfig().sessionCache();
+        logger.info("[pwt-netopt] 已启动 (policy={}, zstd={}, pingProbe={}, flushOnChannelFlush={}, backendReadCompleteFlush={}, flushIntervalMs={}, sessionCache={} (slots={}, maxMB={}))",
                 config.policy(),
                 ZstdNativeAvailability.isAvailable() && config.codecConfig().zstdEnabled(),
                 channelAccessor.supportsPingProbe(),
                 config.codecConfig().flushOnChannelFlush(),
                 config.backendReadCompleteFlush(),
-                config.codecConfig().flushIntervalMs());
+                config.codecConfig().flushIntervalMs(),
+                cacheCfg.enabled(),
+                cacheCfg.maxSlots(),
+                cacheCfg.maxCacheBytes() / (1024 * 1024));
     }
 
     @Subscribe
@@ -196,12 +200,12 @@ public final class NetOptVelocityPlugin {
         // 断线兜底：通道关闭时立即释放挂起的 EventTask
         clientChannel.closeFuture().addListener(f -> session.completeNegotiation());
 
-        // P1-2：固化协商快照，确保 negotiate_v1 通告的 windowLog/maxBatchBytes/caps 与最终激活严格一致（免疫 /netopt reload）
+        // P1-2：固化协商快照，确保 negotiate_v1 通告的 windowLog/maxBatchBytes/caps/sessionCache 与最终激活严格一致（免疫 /netopt reload）
         NetOptCodecConfig baseCfg = config.codecConfig();
         NegotiatePayload negotiate = NegotiatePayload.create(
-                baseCfg.zstdEnabled(), baseCfg.windowLog(), baseCfg.maxBatchBytes());
+                baseCfg.zstdEnabled(), baseCfg.windowLog(), baseCfg.maxBatchBytes(), baseCfg.sessionCache());
         session.setNegotiationSnapshot(new NetOptSession.NegotiationSnapshot(
-                baseCfg, negotiate.caps(), negotiate.windowLog(), negotiate.maxBatchBytes()));
+                baseCfg, negotiate.caps(), negotiate.windowLog(), negotiate.maxBatchBytes(), negotiate.sessionCache()));
 
         // 1. 挂载 1-RTT Pong 哨兵探针（如果支持）
         if (channelAccessor.supportsPingProbe()) {
@@ -296,7 +300,7 @@ public final class NetOptVelocityPlugin {
 
         // 双方能力交集（基于握手快照而非可变实时配置）
         byte negotiatedCaps = (byte) (snapshot.announcedCaps() & ack.acceptedCaps());
-        if (negotiatedCaps == 0) {
+        if ((negotiatedCaps & (NetOptConstants.CAP_ZSTD_STREAM | NetOptConstants.CAP_BATCH_FRAME)) == 0) {
             handleFallbackOrKick(session, null);
             return;
         }
@@ -315,7 +319,20 @@ public final class NetOptVelocityPlugin {
             return;
         }
 
+        // S2C 会话缓存参数交集（取服务端通告与客户端上限的 min；v1 客户端不含 CAP_SESSION_CACHE 时自动关闭）
+        NetOptCodecConfig.SessionCacheConfig effectiveCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
+        if ((negotiatedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0 && snapshot.announcedSessionCache().enabled()) {
+            effectiveCache = snapshot.announcedSessionCache()
+                    .intersectClientLimits(ack.maxSlots(), ack.maxCacheBytes());
+            if (!effectiveCache.enabled()) {
+                negotiatedCaps = (byte) (negotiatedCaps & ~NetOptConstants.CAP_SESSION_CACHE);
+            }
+        } else {
+            negotiatedCaps = (byte) (negotiatedCaps & ~NetOptConstants.CAP_SESSION_CACHE);
+        }
+
         session.setAcceptedCaps(negotiatedCaps);
+        session.setNegotiatedSessionCache(effectiveCache);
 
         // 重设 switch_ready 独立兜底超时，发送 Stop-and-Wait 屏障包 switch_v1
         ScheduledTask switchTimeout = proxy.getScheduler()
@@ -349,11 +366,12 @@ public final class NetOptVelocityPlugin {
             return;
         }
 
-        // P1-2：严格使用握手开始时固化的快照构建编解码器，与客户端收到的 negotiate_v1 参数 100% 一致
+        // P1-2：严格使用握手开始时固化的快照构建编解码器，与客户端收到的 negotiate_v1 / ack_v1 交集参数 100% 一致
         NetOptCodecConfig activeCfg = snapshot.codecConfig().withNegotiated(
                 session.acceptedCaps(),
                 snapshot.announcedWindowLog(),
-                snapshot.announcedMaxBatchBytes()
+                snapshot.announcedMaxBatchBytes(),
+                session.negotiatedSessionCache()
         );
 
         // P1-6：切换失败时断开会话并释放 gate，严禁以半切换状态继续进入 PLAY

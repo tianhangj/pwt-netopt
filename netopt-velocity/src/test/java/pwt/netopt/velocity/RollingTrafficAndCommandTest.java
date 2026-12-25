@@ -3,6 +3,8 @@ package pwt.netopt.velocity;
 import com.velocitypowered.api.command.SimpleCommand;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
+import com.velocitypowered.api.scheduler.ScheduledTask;
+import com.velocitypowered.api.scheduler.Scheduler;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.junit.jupiter.api.Test;
@@ -36,6 +38,7 @@ class RollingTrafficAndCommandTest {
 
         // T=1000: 1 秒突发峰值（100 KB raw -> 25 KB wire, 500 pkts, 10 frames）
         w.recordS2c(1000, 100_000, 25_000, 500, 10);
+        w.recordS2cCacheHit(1000, 60_000);
         w.recordC2s(1000, 2_000, 1_000, 20);
 
         // T=1010: 平稳流量（20 KB raw -> 5 KB wire, 100 pkts, 5 frames）
@@ -54,6 +57,9 @@ class RollingTrafficAndCommandTest {
         assertEquals(31_000.0 * 100.0 / 122_000.0, s1m.compressionRatioPct(), 0.01);
         assertEquals((1.0 - 31_000.0 / 122_000.0) * 100.0, s1m.savePct(), 0.01);
         assertEquals(40.0, s1m.avgPacketsPerFrame(), 0.01);
+        assertEquals(1, s1m.s2cCacheHits());
+        assertEquals(60_000, s1m.s2cCacheHitBytes());
+        assertEquals(50.0, s1m.s2cCacheHitRatePct(), 0.01);
 
         // 推进到 T=1070（距 T=1000 已 70 秒：超出 1m，但仍在 5m 与 1h 内）
         w.recordS2c(1070, 10_000, 4_000, 40, 2);
@@ -85,7 +91,7 @@ class RollingTrafficAndCommandTest {
     @Test
     void allPlayersCanViewOwnAndServerStatusWhileAdminCommandsRemainProtected(@TempDir Path tempDir) throws Exception {
         var logger = LoggerFactory.getLogger("test");
-        AtomicLong clock = new AtomicLong(10_000L);
+        AtomicLong clock = new AtomicLong(TrafficAggregator.currentHourTs() + 100L);
         VelocityPluginConfig cfg = new VelocityPluginConfig(tempDir);
         cfg.load();
 
@@ -113,8 +119,9 @@ class RollingTrafficAndCommandTest {
             s2.forceState(NetOptSession.State.VANILLA_FALLBACK);
             sessions.put(p2Id, s2);
 
-            // 记录两名玩家的流量
+            // 记录两名玩家的流量（含 S2C 会话缓存命中）
             agg.recordS2c("survival", p1Id.toString(), "Steve", "NETOPT", 200_000, 50_000, 1000, 25);
+            agg.recordS2cCacheHit("survival", p1Id.toString(), "Steve", "NETOPT", 80_000);
             agg.recordC2s("survival", p1Id.toString(), "Steve", "NETOPT", 4_000, 2_000, 40);
             agg.recordS2c("creative", p2Id.toString(), "AdminAlex", "VANILLA", 100_000, 80_000, 500, 500);
             clock.addAndGet(9); // 跨度 10s
@@ -140,6 +147,7 @@ class RollingTrafficAndCommandTest {
             assertTrue(joined.contains("平均速率"), joined);
             assertTrue(joined.contains("峰值速率"), joined);
             assertTrue(joined.contains("压缩率"), joined);
+            assertTrue(joined.contains("缓存命中"), joined);
 
             // 3. 普通玩家仅查自己或仅查服务器整体均允许
             p1Messages.clear();
@@ -163,9 +171,15 @@ class RollingTrafficAndCommandTest {
             cmd.execute(invocation(p1, "reload"));
             assertTrue(String.join("\n", p1Messages).contains("没有权限"));
 
-            // 5. 管理员可查询他人状态
+            // 5. 管理员可查询他人状态及 /netopt stats（包含 S2C 缓存命中次数、字节与命中率）
             cmd.execute(invocation(p2, "status", "Steve"));
             assertTrue(String.join("\n", p2Messages).contains("玩家 NetOpt 状态 (Steve)"));
+
+            p2Messages.clear();
+            cmd.execute(invocation(p2, "stats", "all", "24"));
+            String statsOut = String.join("\n", p2Messages);
+            assertTrue(statsOut.contains("NETOPT vs VANILLA 对比"), statsOut);
+            assertTrue(statsOut.contains("缓存命中 1次/78.1 KB (命中率 40.0%)"), statsOut);
         }
     }
 
@@ -208,6 +222,30 @@ class RollingTrafficAndCommandTest {
     }
 
     private static ProxyServer fakeProxy(List<Player> players) {
+        Scheduler inlineScheduler = (Scheduler) Proxy.newProxyInstance(
+                Scheduler.class.getClassLoader(),
+                new Class[]{Scheduler.class},
+                (proxy, method, args) -> {
+                    if ("buildTask".equals(method.getName()) && args != null && args.length >= 2 && args[1] instanceof Runnable task) {
+                        return Proxy.newProxyInstance(
+                                Scheduler.TaskBuilder.class.getClassLoader(),
+                                new Class[]{Scheduler.TaskBuilder.class},
+                                (tb, tbMethod, tbArgs) -> {
+                                    if ("schedule".equals(tbMethod.getName())) {
+                                        task.run();
+                                        return (ScheduledTask) Proxy.newProxyInstance(
+                                                ScheduledTask.class.getClassLoader(),
+                                                new Class[]{ScheduledTask.class},
+                                                (st, stMethod, stArgs) -> null
+                                        );
+                                    }
+                                    return tb;
+                                }
+                        );
+                    }
+                    return null;
+                }
+        );
         return (ProxyServer) Proxy.newProxyInstance(
                 ProxyServer.class.getClassLoader(),
                 new Class[]{ProxyServer.class},
@@ -219,6 +257,7 @@ class RollingTrafficAndCommandTest {
                                 .filter(p -> p.getUsername().equalsIgnoreCase(target))
                                 .findFirst();
                     }
+                    case "getScheduler" -> inlineScheduler;
                     default -> Optional.empty();
                 }
         );

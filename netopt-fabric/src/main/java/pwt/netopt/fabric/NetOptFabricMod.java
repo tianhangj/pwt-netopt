@@ -93,14 +93,17 @@ public final class NetOptFabricMod implements ModInitializer {
         // STANDALONE 直连模式：注册服务端 CONFIGURATION 握手逻辑
         registerStandaloneHandshake();
 
-        LOGGER.info("[pwt-netopt] Fabric 模块已初始化 (mode={}, sendMode={}, flushThreshold={}, broadcastCache={}, windowLog={}, level={}, zstd={})",
+        LOGGER.info("[pwt-netopt] Fabric 模块已初始化 (mode={}, sendMode={}, flushThreshold={}, broadcastCache={}, windowLog={}, level={}, zstd={}, sessionCache={}({}slots/{}MB))",
                 config.serverMode(),
                 config.sendMode(),
                 config.flushConsolidationThreshold(),
                 config.broadcastCacheEnabled(),
                 config.codecConfig().windowLog(),
                 config.codecConfig().compressionLevel(),
-                ZstdNativeAvailability.isAvailable());
+                ZstdNativeAvailability.isAvailable(),
+                config.cacheEnabled(),
+                config.cacheMaxSlots(),
+                config.cacheMaxMb());
     }
 
     private void registerStandaloneHandshake() {
@@ -122,11 +125,10 @@ public final class NetOptFabricMod implements ModInitializer {
             }
             ch.attr(StandaloneKeys.MOD_VERIFIED).set(Boolean.TRUE);
 
-            byte serverCaps = snapshot.codecSnapshot().zstdEnabled()
-                    ? NetOptConstants.CAP_ALL
-                    : NetOptConstants.CAP_BATCH_FRAME;
-            byte negotiated = (byte) (serverCaps & payload.payload().acceptedCaps());
-            if (negotiated == 0) {
+            byte serverCaps = snapshot.announcedCaps();
+            var ack = payload.payload();
+            byte negotiated = (byte) (serverCaps & ack.acceptedCaps());
+            if ((negotiated & (NetOptConstants.CAP_ZSTD_STREAM | NetOptConstants.CAP_BATCH_FRAME)) == 0) {
                 ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(null);
                 return;
             }
@@ -137,7 +139,18 @@ public final class NetOptFabricMod implements ModInitializer {
                 ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(null);
                 return;
             }
+            NetOptCodecConfig.SessionCacheConfig effectiveCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
+            if ((negotiated & NetOptConstants.CAP_SESSION_CACHE) != 0 && snapshot.announcedSessionCache().enabled()) {
+                effectiveCache = snapshot.announcedSessionCache()
+                        .intersectClientLimits(ack.maxSlots(), ack.maxCacheBytes());
+                if (!effectiveCache.enabled()) {
+                    negotiated = (byte) (negotiated & ~NetOptConstants.CAP_SESSION_CACHE);
+                }
+            } else {
+                negotiated = (byte) (negotiated & ~NetOptConstants.CAP_SESSION_CACHE);
+            }
             ch.attr(StandaloneKeys.NEGOTIATED_CAPS).set(negotiated);
+            ch.attr(StandaloneKeys.NEGOTIATED_CACHE).set(effectiveCache);
             context.responseSender().sendPacket(NetOptPayloads.SwitchCustomPayload.INSTANCE);
         });
 
@@ -150,12 +163,13 @@ public final class NetOptFabricMod implements ModInitializer {
                 return;
             }
             Byte caps = ch.attr(StandaloneKeys.NEGOTIATED_CAPS).getAndSet(null);
+            NetOptCodecConfig.SessionCacheConfig negotiatedCache = ch.attr(StandaloneKeys.NEGOTIATED_CACHE).getAndSet(null);
             StandaloneNegotiation snapshot = ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).getAndSet(null);
             if (caps == null || snapshot == null) {
                 return;
             }
             NetOptCodecConfig activeCfg = snapshot.codecSnapshot().withNegotiated(
-                    caps, snapshot.windowLog(), snapshot.maxBatchBytes());
+                    caps, snapshot.windowLog(), snapshot.maxBatchBytes(), negotiatedCache);
             NetOptPipelineHelper.switchServerPipeline(ch, activeCfg, config.debugPipeline());
             Connection conn = extractConnectionFromListener(context.packetListener());
             if (conn instanceof ConnectionDuck duck) {
@@ -181,10 +195,11 @@ public final class NetOptFabricMod implements ModInitializer {
                 return;
             }
             NetOptCodecConfig base = config.codecConfig();
-            NegotiatePayload neg = NegotiatePayload.create(base.zstdEnabled(), base.windowLog(), base.maxBatchBytes());
+            NegotiatePayload neg = NegotiatePayload.create(
+                    base.zstdEnabled(), base.windowLog(), base.maxBatchBytes(), base.sessionCache());
             ch.attr(StandaloneKeys.MOD_VERIFIED).set(Boolean.FALSE);
             ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(
-                    new StandaloneNegotiation(base, neg.windowLog(), neg.maxBatchBytes()));
+                    new StandaloneNegotiation(base, neg.caps(), neg.windowLog(), neg.maxBatchBytes(), neg.sessionCache()));
             ServerConfigurationNetworking.send(handler, new NetOptPayloads.NegotiateCustomPayload(neg));
 
             if (config.standaloneRequired()) {
@@ -240,11 +255,19 @@ public final class NetOptFabricMod implements ModInitializer {
         ACTIVE_QUEUES.remove(queue);
     }
 
-    private record StandaloneNegotiation(NetOptCodecConfig codecSnapshot, byte windowLog, int maxBatchBytes) {}
+    private record StandaloneNegotiation(
+            NetOptCodecConfig codecSnapshot,
+            byte announcedCaps,
+            byte windowLog,
+            int maxBatchBytes,
+            NetOptCodecConfig.SessionCacheConfig announcedSessionCache
+    ) {}
 
     private static final class StandaloneKeys {
         static final io.netty.util.AttributeKey<Byte> NEGOTIATED_CAPS =
                 io.netty.util.AttributeKey.valueOf("pwt_netopt:negotiated_caps");
+        static final io.netty.util.AttributeKey<NetOptCodecConfig.SessionCacheConfig> NEGOTIATED_CACHE =
+                io.netty.util.AttributeKey.valueOf("pwt_netopt:negotiated_cache");
         static final io.netty.util.AttributeKey<StandaloneNegotiation> NEGOTIATION_SNAPSHOT =
                 io.netty.util.AttributeKey.valueOf("pwt_netopt:negotiation_snapshot");
         static final io.netty.util.AttributeKey<Boolean> MOD_VERIFIED =
