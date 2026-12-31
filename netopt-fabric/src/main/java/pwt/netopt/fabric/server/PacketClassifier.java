@@ -105,8 +105,7 @@ public final class PacketClassifier {
 
     public static boolean isLowPriorityDroppable(Packet<?> packet) {
         return packet instanceof ClientboundLevelParticlesPacket
-                || packet instanceof ClientboundSoundPacket
-                || packet instanceof ClientboundSetEntityMotionPacket;
+                || packet instanceof ClientboundSoundPacket;
     }
 
     public static boolean isKnownImmutable(Packet<?> packet) {

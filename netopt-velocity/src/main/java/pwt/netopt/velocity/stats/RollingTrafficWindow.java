@@ -34,7 +34,10 @@ public final class RollingTrafficWindow {
             long peakWireBytesPerSec,
             long peakPacketsPerSec,
             long s2cCacheHits,
-            long s2cCacheHitBytes
+            long s2cCacheHitBytes,
+            long s2cCacheCandidates,
+            long s2cCacheCandidateBytes,
+            long s2cCacheEvictions
     ) {
         public WindowSnapshot(
                 int windowSeconds,
@@ -50,7 +53,28 @@ public final class RollingTrafficWindow {
                 long peakPacketsPerSec
         ) {
             this(windowSeconds, elapsedSeconds, s2cRaw, s2cWire, s2cPackets, s2cFrames,
-                    c2sRaw, c2sWire, c2sPackets, peakWireBytesPerSec, peakPacketsPerSec, 0L, 0L);
+                    c2sRaw, c2sWire, c2sPackets, peakWireBytesPerSec, peakPacketsPerSec,
+                    0L, 0L, 0L, 0L, 0L);
+        }
+
+        public WindowSnapshot(
+                int windowSeconds,
+                long elapsedSeconds,
+                long s2cRaw,
+                long s2cWire,
+                long s2cPackets,
+                long s2cFrames,
+                long c2sRaw,
+                long c2sWire,
+                long c2sPackets,
+                long peakWireBytesPerSec,
+                long peakPacketsPerSec,
+                long s2cCacheHits,
+                long s2cCacheHitBytes
+        ) {
+            this(windowSeconds, elapsedSeconds, s2cRaw, s2cWire, s2cPackets, s2cFrames,
+                    c2sRaw, c2sWire, c2sPackets, peakWireBytesPerSec, peakPacketsPerSec,
+                    s2cCacheHits, s2cCacheHitBytes, 0L, 0L, 0L);
         }
 
         public long totalRaw() {
@@ -94,10 +118,17 @@ public final class RollingTrafficWindow {
         }
 
         /**
-         * S2C 会话缓存字节命中率（{@code s2cCacheHitBytes / s2cRaw * 100%}）。
+         * S2C 会话缓存字节占全量原始下行比例（{@code s2cCacheHitBytes / s2cRaw * 100%}）。
          */
         public double s2cCacheHitRatePct() {
             return s2cRaw > 0 ? (double) s2cCacheHitBytes * 100.0 / s2cRaw : 0.0;
+        }
+
+        /**
+         * S2C 会话缓存候选命中率（{@code s2cCacheHitBytes / s2cCacheCandidateBytes * 100%}）。
+         */
+        public double s2cCandidateHitRatePct() {
+            return s2cCacheCandidateBytes > 0 ? (double) s2cCacheHitBytes * 100.0 / s2cCacheCandidateBytes : 0.0;
         }
     }
 
@@ -109,6 +140,9 @@ public final class RollingTrafficWindow {
     private final long[] secS2cFrames = new long[SEC_SLOTS];
     private final long[] secS2cCacheHits = new long[SEC_SLOTS];
     private final long[] secS2cCacheHitBytes = new long[SEC_SLOTS];
+    private final long[] secS2cCacheCandidates = new long[SEC_SLOTS];
+    private final long[] secS2cCacheCandidateBytes = new long[SEC_SLOTS];
+    private final long[] secS2cCacheEvictions = new long[SEC_SLOTS];
     private final long[] secC2sRaw = new long[SEC_SLOTS];
     private final long[] secC2sWire = new long[SEC_SLOTS];
     private final long[] secC2sPackets = new long[SEC_SLOTS];
@@ -121,6 +155,9 @@ public final class RollingTrafficWindow {
     private final long[] tenS2cFrames = new long[TEN_SEC_SLOTS];
     private final long[] tenS2cCacheHits = new long[TEN_SEC_SLOTS];
     private final long[] tenS2cCacheHitBytes = new long[TEN_SEC_SLOTS];
+    private final long[] tenS2cCacheCandidates = new long[TEN_SEC_SLOTS];
+    private final long[] tenS2cCacheCandidateBytes = new long[TEN_SEC_SLOTS];
+    private final long[] tenS2cCacheEvictions = new long[TEN_SEC_SLOTS];
     private final long[] tenC2sRaw = new long[TEN_SEC_SLOTS];
     private final long[] tenC2sWire = new long[TEN_SEC_SLOTS];
     private final long[] tenC2sPackets = new long[TEN_SEC_SLOTS];
@@ -167,18 +204,48 @@ public final class RollingTrafficWindow {
         }
     }
 
+    public synchronized void recordS2cCacheEvent(
+            long epochSec,
+            long rawBytes,
+            boolean hit,
+            boolean store,
+            int evictedCount,
+            boolean largeCandidate
+    ) {
+        if (rawBytes <= 0 && evictedCount <= 0) {
+            return;
+        }
+        boolean isCandidate = largeCandidate || hit || store;
+        long bytes = Math.max(0L, rawBytes);
+        long evictions = Math.max(0L, evictedCount);
+
+        markTimestamp(epochSec);
+        int sIdx = prepareSecSlot(epochSec);
+        int tIdx = prepareTenSlot(epochSec);
+
+        if (isCandidate && bytes > 0) {
+            secS2cCacheCandidates[sIdx] += 1L;
+            secS2cCacheCandidateBytes[sIdx] += bytes;
+            tenS2cCacheCandidates[tIdx] += 1L;
+            tenS2cCacheCandidateBytes[tIdx] += bytes;
+        }
+        if (hit && bytes > 0) {
+            secS2cCacheHits[sIdx] += 1L;
+            secS2cCacheHitBytes[sIdx] += bytes;
+            tenS2cCacheHits[tIdx] += 1L;
+            tenS2cCacheHitBytes[tIdx] += bytes;
+        }
+        if (evictions > 0) {
+            secS2cCacheEvictions[sIdx] += evictions;
+            tenS2cCacheEvictions[tIdx] += evictions;
+        }
+    }
+
     public synchronized void recordS2cCacheHit(long epochSec, long rawBytes) {
         if (rawBytes <= 0) {
             return;
         }
-        markTimestamp(epochSec);
-        int sIdx = prepareSecSlot(epochSec);
-        secS2cCacheHits[sIdx] += 1L;
-        secS2cCacheHitBytes[sIdx] += rawBytes;
-
-        int tIdx = prepareTenSlot(epochSec);
-        tenS2cCacheHits[tIdx] += 1L;
-        tenS2cCacheHitBytes[tIdx] += rawBytes;
+        recordS2cCacheEvent(epochSec, rawBytes, true, false, 0, true);
     }
 
     public synchronized void recordC2s(long epochSec, long rawBytes, long wireBytes, int packets) {
@@ -215,7 +282,7 @@ public final class RollingTrafficWindow {
             throw new IllegalArgumentException("windowSeconds must be positive: " + windowSeconds);
         }
         if (firstRecordSec == Long.MIN_VALUE) {
-            return new WindowSnapshot(windowSeconds, 0L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            return new WindowSnapshot(windowSeconds, 0L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         }
         if (windowSeconds <= SEC_SLOTS) {
             return snapshotSecondsLayer(windowSeconds, nowSec);
@@ -231,6 +298,7 @@ public final class RollingTrafficWindow {
         long minSec = nowSec - windowSeconds + 1L;
         long s2cRaw = 0, s2cWire = 0, s2cPkts = 0, s2cFrames = 0;
         long s2cCacheHits = 0, s2cCacheHitBytes = 0;
+        long s2cCacheCandidates = 0, s2cCacheCandidateBytes = 0, s2cCacheEvictions = 0;
         long c2sRaw = 0, c2sWire = 0, c2sPkts = 0;
         long peakWire = 0, peakPkts = 0;
 
@@ -243,6 +311,9 @@ public final class RollingTrafficWindow {
                 s2cFrames += secS2cFrames[i];
                 s2cCacheHits += secS2cCacheHits[i];
                 s2cCacheHitBytes += secS2cCacheHitBytes[i];
+                s2cCacheCandidates += secS2cCacheCandidates[i];
+                s2cCacheCandidateBytes += secS2cCacheCandidateBytes[i];
+                s2cCacheEvictions += secS2cCacheEvictions[i];
                 c2sRaw += secC2sRaw[i];
                 c2sWire += secC2sWire[i];
                 c2sPkts += secC2sPackets[i];
@@ -257,7 +328,8 @@ public final class RollingTrafficWindow {
         long activeSince = Math.max(firstRecordSec, minSec);
         long elapsed = nowSec < activeSince ? 0L : Math.max(1L, Math.min(windowSeconds, nowSec - activeSince + 1L));
         return new WindowSnapshot(windowSeconds, elapsed, s2cRaw, s2cWire, s2cPkts, s2cFrames,
-                c2sRaw, c2sWire, c2sPkts, peakWire, peakPkts, s2cCacheHits, s2cCacheHitBytes);
+                c2sRaw, c2sWire, c2sPkts, peakWire, peakPkts,
+                s2cCacheHits, s2cCacheHitBytes, s2cCacheCandidates, s2cCacheCandidateBytes, s2cCacheEvictions);
     }
 
     private WindowSnapshot snapshotTenSecondsLayer(int windowSeconds, long nowSec) {
@@ -267,6 +339,7 @@ public final class RollingTrafficWindow {
 
         long s2cRaw = 0, s2cWire = 0, s2cPkts = 0, s2cFrames = 0;
         long s2cCacheHits = 0, s2cCacheHitBytes = 0;
+        long s2cCacheCandidates = 0, s2cCacheCandidateBytes = 0, s2cCacheEvictions = 0;
         long c2sRaw = 0, c2sWire = 0, c2sPkts = 0;
         long peakWire = 0, peakPkts = 0;
 
@@ -279,6 +352,9 @@ public final class RollingTrafficWindow {
                 s2cFrames += tenS2cFrames[i];
                 s2cCacheHits += tenS2cCacheHits[i];
                 s2cCacheHitBytes += tenS2cCacheHitBytes[i];
+                s2cCacheCandidates += tenS2cCacheCandidates[i];
+                s2cCacheCandidateBytes += tenS2cCacheCandidateBytes[i];
+                s2cCacheEvictions += tenS2cCacheEvictions[i];
                 c2sRaw += tenC2sRaw[i];
                 c2sWire += tenC2sWire[i];
                 c2sPkts += tenC2sPackets[i];
@@ -292,7 +368,8 @@ public final class RollingTrafficWindow {
         long activeSince = Math.max(firstRecordSec, windowStartSec);
         long elapsed = nowSec < activeSince ? 0L : Math.max(1L, Math.min(windowSeconds, nowSec - activeSince + 1L));
         return new WindowSnapshot(windowSeconds, elapsed, s2cRaw, s2cWire, s2cPkts, s2cFrames,
-                c2sRaw, c2sWire, c2sPkts, peakWire, peakPkts, s2cCacheHits, s2cCacheHitBytes);
+                c2sRaw, c2sWire, c2sPkts, peakWire, peakPkts,
+                s2cCacheHits, s2cCacheHitBytes, s2cCacheCandidates, s2cCacheCandidateBytes, s2cCacheEvictions);
     }
 
     private void markTimestamp(long epochSec) {
@@ -314,6 +391,9 @@ public final class RollingTrafficWindow {
             secS2cFrames[idx] = 0;
             secS2cCacheHits[idx] = 0;
             secS2cCacheHitBytes[idx] = 0;
+            secS2cCacheCandidates[idx] = 0;
+            secS2cCacheCandidateBytes[idx] = 0;
+            secS2cCacheEvictions[idx] = 0;
             secC2sRaw[idx] = 0;
             secC2sWire[idx] = 0;
             secC2sPackets[idx] = 0;
@@ -332,6 +412,9 @@ public final class RollingTrafficWindow {
             tenS2cFrames[idx] = 0;
             tenS2cCacheHits[idx] = 0;
             tenS2cCacheHitBytes[idx] = 0;
+            tenS2cCacheCandidates[idx] = 0;
+            tenS2cCacheCandidateBytes[idx] = 0;
+            tenS2cCacheEvictions[idx] = 0;
             tenC2sRaw[idx] = 0;
             tenC2sWire[idx] = 0;
             tenC2sPackets[idx] = 0;

@@ -17,10 +17,11 @@ import java.util.List;
  * [VarInt frameLen][byte flags][payload (frameLen - 1 bytes)]
  * </pre>
  * <ul>
- *   <li>支持 {@code FLAG_RESET_DICT (0x04)} 空同步帧或携带数据的重置帧（仅重置 Zstd 窗口，保留 S2C 会话缓存）；</li>
+ *   <li>支持 {@code FLAG_RESET_DICT (0x04)} 空同步帧或携带数据的重置帧（同时重置小包与大包 Zstd 窗口，保留 S2C 会话缓存）；</li>
  *   <li>支持 {@code FLAG_COMPRESSED (0x01)} 流式 Zstd 解压；</li>
  *   <li>支持 {@code FLAG_BATCH (0x02)} 批帧拆分并逐个向后递交独立 {@link ByteBuf}；</li>
- *   <li>支持 {@code FLAG_CACHE_TAGGED (0x08)} S2C 会话缓存解包（{@code PLAIN / STORE / REF / CLEAR / EVICT}），未置位时 100% 走 v1 路径；</li>
+ *   <li>支持 {@code FLAG_CACHE_TAGGED (0x08)} S2C 会话缓存解包（v2 {@code PLAIN/STORE/REF/CLEAR/EVICT} 与 v3 大包紧凑 2-bit token 流）；</li>
+ *   <li>支持 {@code FLAG_LARGE_FRAME (0x10)} S2C 独立大包流解压与 FastCDC 块级重建；</li>
  *   <li>严格配对释放所有中间缓冲，并在 {@code channelInactive}/{@code handlerRemoved0} 幂等释放原生 Zstd 上下文与会话缓存。</li>
  * </ul>
  */
@@ -29,6 +30,7 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
     private final boolean c2sDirection;
     private final TrafficObserver observer;
     private ZstdStreamContext zstd;
+    private ZstdStreamContext largeZstd;
     private SessionCacheReceiver sessionCache;
 
     public NetOptFrameDecoder(NetOptCodecConfig config, boolean c2sDirection) {
@@ -40,6 +42,9 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
         this.c2sDirection = c2sDirection;
         this.observer = observer != null ? observer : TrafficObserver.NOOP;
         this.zstd = config.zstdEnabled() ? ZstdStreamContext.forDecoder(config) : null;
+        this.largeZstd = (!c2sDirection && config.zstdEnabled() && config.largePacket().enabled())
+                ? ZstdStreamContext.forLargeDecoder(config)
+                : null;
         this.sessionCache = (!c2sDirection && config.sessionCache().enabled())
                 ? new SessionCacheReceiver(config.sessionCache())
                 : null;
@@ -73,9 +78,15 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
             boolean compressed = (flags & NetOptConstants.FLAG_COMPRESSED) != 0;
             boolean batch = (flags & NetOptConstants.FLAG_BATCH) != 0;
             boolean cacheTagged = (flags & NetOptConstants.FLAG_CACHE_TAGGED) != 0;
+            boolean largeFrame = (flags & NetOptConstants.FLAG_LARGE_FRAME) != 0;
 
-            if (resetDict && zstd != null) {
-                zstd.resetDecompressor();
+            if (resetDict) {
+                if (zstd != null) {
+                    zstd.resetDecompressor();
+                }
+                if (largeZstd != null) {
+                    largeZstd.resetDecompressor();
+                }
             }
 
             if (payloadLen == 0) {
@@ -83,6 +94,22 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
                 if (!resetDict) {
                     throw new CorruptedFrameException("Empty NetOpt payload without FLAG_RESET_DICT");
                 }
+                continue;
+            }
+
+            if (largeFrame) {
+                if (c2sDirection || !config.largePacket().enabled()) {
+                    throw new CorruptedFrameException(
+                            "Received FLAG_LARGE_FRAME while large-packet split is disabled or on C2S");
+                }
+                if (batch) {
+                    throw new CorruptedFrameException("FLAG_LARGE_FRAME cannot be combined with FLAG_BATCH");
+                }
+                if (cacheTagged && sessionCache == null) {
+                    throw new CorruptedFrameException(
+                            "Received FLAG_LARGE_FRAME | FLAG_CACHE_TAGGED while session cache is disabled");
+                }
+                decodeLargeFrame(ctx, in, out, payloadLen, wireBytes, compressed, cacheTagged);
                 continue;
             }
 
@@ -140,6 +167,121 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
                     ReferenceCountUtil.release(rawPayload);
                 }
             }
+        }
+    }
+
+    private void decodeLargeFrame(
+            ChannelHandlerContext ctx,
+            ByteBuf in,
+            List<Object> out,
+            int payloadLen,
+            int wireBytes,
+            boolean compressed,
+            boolean cacheTagged
+    ) {
+        ByteBuf rawPayload = null;
+        try {
+            if (compressed) {
+                if (largeZstd == null) {
+                    throw new CorruptedFrameException("Received compressed FLAG_LARGE_FRAME while large Zstd is disabled");
+                }
+                ByteBuf compressedSlice = in.readSlice(payloadLen);
+                rawPayload = largeZstd.decompress(ctx.alloc(), compressedSlice);
+            } else {
+                rawPayload = in.readRetainedSlice(payloadLen);
+            }
+
+            long rawBytes;
+            if (cacheTagged) {
+                ByteBuf reconstructed = decodeLargeTokenStream(ctx, rawPayload);
+                rawBytes = reconstructed.readableBytes();
+                out.add(reconstructed);
+            } else {
+                rawBytes = rawPayload.readableBytes();
+                out.add(rawPayload.retain());
+            }
+
+            observer.onS2cFrame(rawBytes, wireBytes, 1, 1);
+        } finally {
+            if (rawPayload != null) {
+                ReferenceCountUtil.release(rawPayload);
+            }
+        }
+    }
+
+    private ByteBuf decodeLargeTokenStream(ChannelHandlerContext ctx, ByteBuf units) {
+        int initialCap = Math.min(Math.max(units.readableBytes(), 32768), config.maxFrameBytes());
+        ByteBuf reconstructed = ctx.alloc().directBuffer(initialCap);
+        boolean emittedData = false;
+        try {
+            while (units.isReadable()) {
+                int h = VarIntCodec.read(units);
+                if (h < 0) {
+                    throw new CorruptedFrameException("Negative large-frame token header: " + h);
+                }
+                int op = h & 3;
+                int slot = h >>> 2;
+                switch (op) {
+                    case NetOptConstants.LARGE_TOKEN_EVICT -> sessionCache.evict(slot);
+                    case NetOptConstants.LARGE_TOKEN_REF -> {
+                        ByteBuf loaded = sessionCache.load(slot);
+                        try {
+                            int len = loaded.readableBytes();
+                            if ((long) reconstructed.readableBytes() + len > config.maxFrameBytes()) {
+                                throw new CorruptedFrameException(
+                                        "Reconstructed large frame exceeds maxFrameBytes: "
+                                                + ((long) reconstructed.readableBytes() + len));
+                            }
+                            reconstructed.writeBytes(loaded);
+                            emittedData = true;
+                        } finally {
+                            loaded.release();
+                        }
+                    }
+                    case NetOptConstants.LARGE_TOKEN_PLAIN -> {
+                        if (slot != 0) {
+                            throw new CorruptedFrameException("Non-zero slot in LARGE_TOKEN_PLAIN: " + slot);
+                        }
+                        int len = VarIntCodec.read(units);
+                        if (len < 0 || len > units.readableBytes()) {
+                            throw new CorruptedFrameException(
+                                    "Invalid large plain token length: " + len + " (remaining=" + units.readableBytes() + ")");
+                        }
+                        if ((long) reconstructed.readableBytes() + len > config.maxFrameBytes()) {
+                            throw new CorruptedFrameException(
+                                    "Reconstructed large frame exceeds maxFrameBytes: "
+                                            + ((long) reconstructed.readableBytes() + len));
+                        }
+                        ByteBuf slice = units.readSlice(len);
+                        reconstructed.writeBytes(slice);
+                        emittedData = true;
+                    }
+                    case NetOptConstants.LARGE_TOKEN_STORE -> {
+                        int len = VarIntCodec.read(units);
+                        if (len < 0 || len > units.readableBytes()) {
+                            throw new CorruptedFrameException(
+                                    "Invalid large store token length: " + len + " (remaining=" + units.readableBytes() + ")");
+                        }
+                        if ((long) reconstructed.readableBytes() + len > config.maxFrameBytes()) {
+                            throw new CorruptedFrameException(
+                                    "Reconstructed large frame exceeds maxFrameBytes: "
+                                            + ((long) reconstructed.readableBytes() + len));
+                        }
+                        ByteBuf slice = units.readSlice(len);
+                        sessionCache.store(slot, slice);
+                        reconstructed.writeBytes(slice);
+                        emittedData = true;
+                    }
+                    default -> throw new CorruptedFrameException("Unknown large-frame token op: " + op);
+                }
+            }
+            if (!emittedData) {
+                throw new CorruptedFrameException("Large-frame token stream contained no data tokens");
+            }
+            return reconstructed;
+        } catch (Throwable t) {
+            reconstructed.release();
+            throw t;
         }
     }
 
@@ -262,6 +404,10 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
         return sessionCache != null;
     }
 
+    public boolean isLargeSplitEnabled() {
+        return !c2sDirection && config.largePacket().enabled();
+    }
+
     public int sessionCacheUsedBytes() {
         return sessionCache == null ? 0 : sessionCache.usedBytes();
     }
@@ -291,6 +437,11 @@ public class NetOptFrameDecoder extends ByteToMessageDecoder {
         this.zstd = null;
         if (z != null) {
             z.close();
+        }
+        ZstdStreamContext lz = this.largeZstd;
+        this.largeZstd = null;
+        if (lz != null) {
+            lz.close();
         }
         SessionCacheReceiver cache = this.sessionCache;
         this.sessionCache = null;

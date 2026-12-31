@@ -24,6 +24,7 @@ import pwt.netopt.core.codec.NetOptBatchZstdEncoder;
 import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.codec.ZstdNativeAvailability;
 import pwt.netopt.core.protocol.AckPayload;
+import pwt.netopt.core.protocol.NegotiateParamsPayload;
 import pwt.netopt.core.protocol.NegotiatePayload;
 import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.velocity.command.NetOptCommand;
@@ -58,6 +59,8 @@ import java.util.concurrent.TimeUnit;
 public final class NetOptVelocityPlugin {
     private static final MinecraftChannelIdentifier CH_NEGOTIATE =
             MinecraftChannelIdentifier.from(NetOptConstants.CHANNEL_NEGOTIATE);
+    private static final MinecraftChannelIdentifier CH_PARAMS_V2 =
+            MinecraftChannelIdentifier.from(NetOptConstants.CHANNEL_PARAMS_V2);
     private static final MinecraftChannelIdentifier CH_ACK =
             MinecraftChannelIdentifier.from(NetOptConstants.CHANNEL_ACK);
     private static final MinecraftChannelIdentifier CH_SWITCH =
@@ -102,8 +105,8 @@ public final class NetOptVelocityPlugin {
             return;
         }
 
-        // 注册仅属于 pwt_netopt: 的通道
-        proxy.getChannelRegistrar().register(CH_NEGOTIATE, CH_ACK, CH_SWITCH, CH_SWITCH_READY);
+        // 注册仅属于 pwt_netopt: 的通道（含版本化 params_v2）
+        proxy.getChannelRegistrar().register(CH_NEGOTIATE, CH_PARAMS_V2, CH_ACK, CH_SWITCH, CH_SWITCH_READY);
 
         // 注册 /netopt 管理与统计指令
         proxy.getCommandManager().register(
@@ -122,24 +125,43 @@ public final class NetOptVelocityPlugin {
                 .buildTask(this, () -> {
                     for (Player p : proxy.getAllPlayers()) {
                         NetOptSession s = sessions.get(p.getUniqueId());
+                        if (s != null) {
+                            NetOptSession.State st = s.state();
+                            if (st != NetOptSession.State.ACTIVE && st != NetOptSession.State.VANILLA_FALLBACK) {
+                                continue;
+                            }
+                        }
+                        String protocolMode = (s != null) ? s.protocolMode() : "VANILLA";
                         String srv = p.getCurrentServer()
                                 .map(sc -> sc.getServerInfo().getName())
                                 .orElse(s != null ? s.currentServerName() : "unknown");
-                        aggregator.recordOnlineSeconds(srv, p.getUniqueId().toString(), p.getUsername(), 5L);
+                        aggregator.recordOnlineSeconds(srv, p.getUniqueId().toString(), p.getUsername(), protocolMode, 5L);
                     }
                 })
                 .delay(5, TimeUnit.SECONDS)
                 .repeat(5, TimeUnit.SECONDS)
                 .schedule();
 
-        NetOptCodecConfig.SessionCacheConfig cacheCfg = config.codecConfig().sessionCache();
-        logger.info("[pwt-netopt] 已启动 (policy={}, zstd={}, pingProbe={}, flushOnChannelFlush={}, backendReadCompleteFlush={}, flushIntervalMs={}, sessionCache={} (slots={}, maxMB={}))",
+        NetOptCodecConfig codec = config.codecConfig();
+        NetOptCodecConfig.SessionCacheConfig cacheCfg = codec.sessionCache();
+        NetOptCodecConfig.LargePacketConfig largeCfg = codec.largePacket();
+        NetOptCodecConfig.AdaptiveFlushConfig adaptiveCfg = codec.adaptiveFlush();
+        logger.info("[pwt-netopt] 已启动 (policy={}, zstd={}, pingProbe={}, orderedAckProbe={}, flushOnChannelFlush={}, backendReadCompleteFlush={}, flushIntervalMs={}, adaptiveFlush={} ({}..{}ms), largeSplit={} (w={}, l={}, threshold={}B, cdc={}), sessionCache={} (slots={}, maxMB={}))",
                 config.policy(),
-                ZstdNativeAvailability.isAvailable() && config.codecConfig().zstdEnabled(),
+                ZstdNativeAvailability.isAvailable() && codec.zstdEnabled(),
                 channelAccessor.supportsPingProbe(),
-                config.codecConfig().flushOnChannelFlush(),
+                channelAccessor.supportsOrderedAckProbe(),
+                codec.flushOnChannelFlush(),
                 config.backendReadCompleteFlush(),
-                config.codecConfig().flushIntervalMs(),
+                codec.flushIntervalMs(),
+                adaptiveCfg.enabled(),
+                adaptiveCfg.minIntervalMs(),
+                adaptiveCfg.maxIntervalMs(),
+                largeCfg.enabled(),
+                largeCfg.windowLog(),
+                largeCfg.compressionLevel(),
+                largeCfg.thresholdBytes(),
+                largeCfg.cdcEnabled(),
                 cacheCfg.enabled(),
                 cacheCfg.maxSlots(),
                 cacheCfg.maxCacheBytes() / (1024 * 1024));
@@ -163,10 +185,11 @@ public final class NetOptVelocityPlugin {
         Player player = event.player();
         NetOptSession session = sessions.computeIfAbsent(player.getUniqueId(), k -> new NetOptSession(player));
 
-        // 切服场景：已激活 NetOpt 的玩家直接调度 Zstd 滑动窗口重置，不阻塞配置阶段
+        // 切服场景：已激活 NetOpt 的玩家开启配置阶段即时刷出保障并调度 Zstd 滑动窗口重置，不阻塞配置阶段
         if (session.state() == NetOptSession.State.ACTIVE) {
             NetOptBatchZstdEncoder encoder = session.activeEncoder();
             if (encoder != null) {
+                encoder.setImmediateFlushMode(true);
                 encoder.scheduleReset();
             }
             return null;
@@ -200,28 +223,42 @@ public final class NetOptVelocityPlugin {
         // 断线兜底：通道关闭时立即释放挂起的 EventTask
         clientChannel.closeFuture().addListener(f -> session.completeNegotiation());
 
-        // P1-2：固化协商快照，确保 negotiate_v1 通告的 windowLog/maxBatchBytes/caps/sessionCache 与最终激活严格一致（免疫 /netopt reload）
+        // P1-2：固化协商快照，确保 negotiate_v1 通告的 windowLog/maxBatchBytes/caps/sessionCache/largeWindowLog 与最终激活严格一致（免疫 /netopt reload）
         NetOptCodecConfig baseCfg = config.codecConfig();
         NegotiatePayload negotiate = NegotiatePayload.create(
-                baseCfg.zstdEnabled(), baseCfg.windowLog(), baseCfg.maxBatchBytes(), baseCfg.sessionCache());
+                baseCfg.zstdEnabled(),
+                baseCfg.windowLog(),
+                baseCfg.maxBatchBytes(),
+                baseCfg.sessionCache(),
+                baseCfg.largePacket()
+        );
         session.setNegotiationSnapshot(new NetOptSession.NegotiationSnapshot(
-                baseCfg, negotiate.caps(), negotiate.windowLog(), negotiate.maxBatchBytes(), negotiate.sessionCache()));
+                baseCfg,
+                negotiate.caps(),
+                negotiate.windowLog(),
+                negotiate.maxBatchBytes(),
+                negotiate.sessionCache(),
+                negotiate.largeWindowLog()
+        ));
 
-        // 1. 挂载 1-RTT Pong 哨兵探针（如果支持）
-        if (channelAccessor.supportsPingProbe()) {
+        // 1. 挂载顺序感知的 1-RTT ACK+Pong 哨兵探针（仅在同时支持 Ping 包与 PluginMessagePacket 顺序探测时启用，
+        //    避免无法观测入站 ACK 顺序的代理版本发生竞态误踢）
+        boolean usePingProbe = channelAccessor.supportsPingProbe() && channelAccessor.supportsOrderedAckProbe();
+        if (usePingProbe) {
             switcher.attachPongProbe(
                     clientChannel,
                     channelAccessor,
                     NetOptConstants.PING_SENTINEL_MAGIC,
+                    NetOptConstants.CHANNEL_ACK,
                     () -> handleUnmoddedOrTimeout(session)
             );
         }
 
-        // 2. 下发 pwt_netopt:negotiate_v1
+        // 2. 下发固定 6 字节 v1 格式的 pwt_netopt:negotiate_v1
         player.sendPluginMessage(CH_NEGOTIATE, negotiate.toBytes());
 
         // 3. 紧随下发 Ping(magicId) 实现 1-RTT 瞬时判定未装模组客户端
-        if (channelAccessor.supportsPingProbe()) {
+        if (usePingProbe) {
             Object pingPkt = channelAccessor.createPingPacket(NetOptConstants.PING_SENTINEL_MAGIC);
             if (pingPkt != null) {
                 clientChannel.eventLoop().execute(() -> {
@@ -271,9 +308,8 @@ public final class NetOptVelocityPlugin {
         }
         session.cancelTimeout();
         Channel ch = session.clientChannel();
-        if (ch != null) {
-            switcher.removePongProbe(ch);
-        }
+        // P0: 严禁在此处提前移除 Pong 探针——保留探针以在本地消费稍后抵达的哨兵 Pong，防止其泄漏到后端。
+        // 探针将在消费匹配 Pong 后自移除，或在进入 PLAY（ServerPostConnectEvent）/ 断线时清理。
 
         AckPayload ack;
         try {
@@ -319,22 +355,31 @@ public final class NetOptVelocityPlugin {
             return;
         }
 
-        // S2C 会话缓存参数交集（取服务端通告与客户端上限的 min；v1 客户端不含 CAP_SESSION_CACHE 时自动关闭）
+        // S2C 会话缓存参数交集与能力位依赖收敛：
+        // - 支持 CAP_EXT_PARAMS 的新版客户端：直接按客户端上限取交集，并通过 params_v2 明确下发最终参数；
+        // - 未置位 CAP_EXT_PARAMS 的旧版 cff4468 客户端：以 SessionCacheConfig.DEFAULT 为客户端基线安全收紧上限，不下发 params_v2；
+        // - 缓存被禁用或交集失效时同时清除 CAP_SESSION_CACHE 与 CAP_CDC_CACHE；
+        // - 未启用 CAP_LARGE_SPLIT 时清除 CAP_CDC_CACHE。
+        boolean useExtParams = (negotiatedCaps & NetOptConstants.CAP_EXT_PARAMS) != 0;
         NetOptCodecConfig.SessionCacheConfig effectiveCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
         if ((negotiatedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0 && snapshot.announcedSessionCache().enabled()) {
-            effectiveCache = snapshot.announcedSessionCache()
-                    .intersectClientLimits(ack.maxSlots(), ack.maxCacheBytes());
+            effectiveCache = useExtParams
+                    ? snapshot.announcedSessionCache().intersectClientLimits(ack.maxSlots(), ack.maxCacheBytes())
+                    : snapshot.announcedSessionCache().intersectLegacyV2Client(ack.maxSlots(), ack.maxCacheBytes());
             if (!effectiveCache.enabled()) {
-                negotiatedCaps = (byte) (negotiatedCaps & ~NetOptConstants.CAP_SESSION_CACHE);
+                negotiatedCaps = (byte) (negotiatedCaps & ~(NetOptConstants.CAP_SESSION_CACHE | NetOptConstants.CAP_CDC_CACHE));
             }
         } else {
-            negotiatedCaps = (byte) (negotiatedCaps & ~NetOptConstants.CAP_SESSION_CACHE);
+            negotiatedCaps = (byte) (negotiatedCaps & ~(NetOptConstants.CAP_SESSION_CACHE | NetOptConstants.CAP_CDC_CACHE));
+        }
+        if ((negotiatedCaps & NetOptConstants.CAP_LARGE_SPLIT) == 0) {
+            negotiatedCaps = (byte) (negotiatedCaps & ~NetOptConstants.CAP_CDC_CACHE);
         }
 
         session.setAcceptedCaps(negotiatedCaps);
         session.setNegotiatedSessionCache(effectiveCache);
 
-        // 重设 switch_ready 独立兜底超时，发送 Stop-and-Wait 屏障包 switch_v1
+        // 重设 switch_ready 独立兜底超时，发送版本化扩展参数（如有）与 Stop-and-Wait 屏障包 switch_v1
         ScheduledTask switchTimeout = proxy.getScheduler()
                 .buildTask(this, () -> {
                     if (session.state() == NetOptSession.State.SWITCHING) {
@@ -348,6 +393,15 @@ public final class NetOptVelocityPlugin {
                 .schedule();
         session.setTimeoutCanceller(switchTimeout::cancel);
 
+        if (useExtParams) {
+            NegotiateParamsPayload paramsPayload = new NegotiateParamsPayload(
+                    NetOptConstants.PROTOCOL_VERSION,
+                    negotiatedCaps,
+                    effectiveCache,
+                    snapshot.announcedLargeWindowLog()
+            );
+            session.player().sendPluginMessage(CH_PARAMS_V2, paramsPayload.toBytes());
+        }
         session.player().sendPluginMessage(CH_SWITCH, EMPTY_BYTES);
     }
 
@@ -371,7 +425,8 @@ public final class NetOptVelocityPlugin {
                 session.acceptedCaps(),
                 snapshot.announcedWindowLog(),
                 snapshot.announcedMaxBatchBytes(),
-                session.negotiatedSessionCache()
+                session.negotiatedSessionCache(),
+                snapshot.announcedLargeWindowLog()
         );
 
         // P1-6：切换失败时断开会话并释放 gate，严禁以半切换状态继续进入 PLAY
@@ -412,7 +467,7 @@ public final class NetOptVelocityPlugin {
         if (isExempt(player)) {
             Channel ch = session.clientChannel();
             if (ch != null) {
-                switcher.removePongProbe(ch);
+                // 保留 PONG_PROBE_NAME 直至消费延迟到达的哨兵 Pong 或进入 PLAY（ServerPostConnectEvent）再清理
                 switcher.injectVanillaProbes(ch, session);
             }
             logger.info("[pwt-netopt] 玩家 {} 未启用 NetOpt，按豁免策略静默回退原版。", session.username());
@@ -445,13 +500,24 @@ public final class NetOptVelocityPlugin {
         if (session == null || switcher == null) {
             return;
         }
+        // 已完成 CONFIGURATION 进入 PLAY：清理可能仍驻留的 Pong 哨兵探针
+        Channel clientCh = session.clientChannel();
+        if (clientCh != null) {
+            switcher.removePongProbe(clientCh);
+        }
         Optional<ServerConnection> current = player.getCurrentServer();
         current.ifPresent(sc -> {
             session.setCurrentServerName(sc.getServerInfo().getName());
-            if (session.state() == NetOptSession.State.ACTIVE && config.backendReadCompleteFlush()) {
-                Channel backendCh = channelAccessor.getBackendChannel(sc);
-                if (backendCh != null) {
-                    switcher.attachBackendTickFlush(backendCh, session);
+            if (session.state() == NetOptSession.State.ACTIVE) {
+                if (config.backendReadCompleteFlush()) {
+                    Channel backendCh = channelAccessor.getBackendChannel(sc);
+                    if (backendCh != null) {
+                        switcher.attachBackendTickFlush(backendCh, session);
+                    }
+                }
+                NetOptBatchZstdEncoder encoder = session.activeEncoder();
+                if (encoder != null) {
+                    encoder.setImmediateFlushMode(false);
                 }
             }
         });

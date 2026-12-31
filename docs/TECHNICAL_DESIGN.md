@@ -73,14 +73,19 @@ pwt-netopt/
 
 | 通道名 | 方向 | 载荷格式 | 作用 |
 |---|---|---|---|
-| `pwt_netopt:negotiate_v1` | S2C | `VarInt protoVer(1)` + `byte caps` + `byte windowLog(20)` + `VarInt maxBatchBytes(65536)` | 服务端/Velocity 通告协议能力（窗口范围 `10..22`，默认 `20`） |
-| `pwt_netopt:ack_v1` | C2S | `VarInt protoVer(1)` + `byte acceptedCaps` | 客户端确认已安装模组并回报实际可用能力（若 `zstd-jni` 加载失败，清除 `CAP_ZSTD` 位） |
+| `pwt_netopt:negotiate_v1` | S2C | 固定 6 B v1 前缀：`VarInt protoVer(1)` + `byte caps` + `byte windowLog(20)` + `VarInt maxBatchBytes(65536)`（严禁追加尾部字节以兼容 678267f 客户端；解码端仍兼容读取 cff4468 旧服务端内联尾部） | 服务端/Velocity 通告协议能力（小包窗口范围 `10..22`，默认 `20`） |
+| `pwt_netopt:ack_v1` | C2S | v1：`VarInt protoVer(1)` + `byte acceptedCaps`<br>v2/v3 可选尾部（`CAP_SESSION_CACHE`）：`VarInt maxSlots` + `VarInt maxCacheBytes` | 客户端确认已安装模组并回报实际可用能力与缓存上限（若 `zstd-jni` 加载失败，清除 `CAP_ZSTD` 位） |
+| `pwt_netopt:params_v2` | S2C | `VarInt protoVer(1)` + `byte negotiatedCaps`<br>可选缓存参数（`CAP_SESSION_CACHE`）：`VarInt maxSlots` + `VarInt maxCacheBytes` + `VarInt minEntryBytes` + `VarInt maxEntryBytes`<br>可选大包窗口（`CAP_LARGE_SPLIT`）：`byte largeWindowLog(20)` | 仅在双方均置位 `CAP_EXT_PARAMS` 时于 `switch_v1` 前下发最终协商的扩展缓存与大包窗口参数 |
 | `pwt_netopt:switch_v1` | S2C | 空载荷（0 B） | 切换屏障：服务端发送此包后暂停下行，等待客户端就绪 |
 | `pwt_netopt:switch_ready_v1` | C2S | 空载荷（0 B） | 客户端确认已静默并即将切换；写出完成后立即原子替换本端 Pipeline |
 
 **能力位 `caps` 定义**：
 - `bit 0 (0x01)`：`CAP_ZSTD_STREAM`（支持流式 Zstd）
 - `bit 1 (0x02)`：`CAP_BATCH_FRAME`（支持批帧合包）
+- `bit 2 (0x04)`：`CAP_SESSION_CACHE`（支持 S2C 会话内非对称 LRU 缓存）
+- `bit 3 (0x08)`：`CAP_LARGE_SPLIT`（支持大小包分流独立流式 Zstd，`>= 8 KiB` 大包走独立高压缩流）
+- `bit 4 (0x10)`：`CAP_CDC_CACHE`（支持大包纯字节 FastCDC 内容定义分块缓存，依赖 `CAP_LARGE_SPLIT` + `CAP_SESSION_CACHE`）
+- `bit 5 (0x20)`：`CAP_EXT_PARAMS`（支持通过 `pwt_netopt:params_v2` 交换扩展参数，保持 `negotiate_v1` 严格 6 B 兼容旧客户端）
 
 **完整握手的 4 步零竞态流程**：
 1. **探测（1-RTT 瞬时判定）**：进入 `CONFIGURATION` 阶段后，Velocity 挂起配置完成流程，连续下发 `negotiate_v1` + 原版 `ClientboundPingPacket(magicId)`。
@@ -109,25 +114,34 @@ pwt-netopt/
 - `frameLen`：紧随其后的 `flags + payload` 总字节数（VarInt，最大保护上限如 `8 MB` 防恶意大包 OOM）。
 - `flags`（1 byte）：
   - `bit 0 (0x01)`：`FLAG_COMPRESSED` — `1` 表示 `payload` 为 Zstd 流式压缩块（以 `ZSTD_e_flush` 结束，保留连接级滑动窗口）；`0` 表示明文直通。
-  - `bit 1 (0x02)`：`FLAG_BATCH` — `1` 表示解压后的明文是批帧序列 `[VarInt subLen_1][pktBytes_1][VarInt subLen_2][pktBytes_2]...`；`0` 表示单个完整原版包 `[pktBytes]`。
-  - `bit 2 (0x04)`：`FLAG_RESET_DICT` — `1` 表示解压本帧前先调用 `ZstdDecompressCtx.reset()` 重置滑动窗口。
+  - `bit 1 (0x02)`：`FLAG_BATCH` — `1` 表示解压后的明文是批帧序列 `[VarInt subLen_1][pktBytes_1][VarInt subLen_2][pktBytes_2]...`；`0` 表示单个完整原版包 `[pktBytes]`（不可与 `FLAG_LARGE_FRAME` 组合）。
+  - `bit 2 (0x04)`：`FLAG_RESET_DICT` — `1` 表示解压本帧前同时调用小包流与大包流 `ZstdDecompressCtx.reset()` 重置滑动窗口（保留 S2C 会话缓存）。
+  - `bit 3 (0x08)`：`FLAG_CACHE_TAGGED` — 单独置位时为 v2 逐包缓存标签；与 `FLAG_LARGE_FRAME` 组合时为 v3 大包紧凑 2-bit token 流 `VarInt((slotId << 2) | op)`（`0=PLAIN`、`1=STORE`、`2=REF`、`3=EVICT`）。
+  - `bit 4 (0x10)`：`FLAG_LARGE_FRAME` — `1` 表示本帧为 S2C 大包分流帧，压缩/解压使用独立的大包流式 Zstd 上下文（`largeZstd`），绝不污染小包流历史字典。
 
 ---
 
 ## 4. `netopt-core` 核心组件设计
 
-1. **`ZstdStreamContext`（连接级原生上下文）**
+1. **`ZstdStreamContext`（大小包分离的连接级原生流式上下文）**
    - 封装 `com.github.luben.zstd.ZstdCompressCtx` 与 `ZstdDecompressCtx`，直接通过 `compressDirectByteBuffer` / `decompressDirectByteBuffer` 操作 Netty Direct `ByteBuf`，避免中间 `byte[]` 堆拷贝。
-   - **压缩参数**：
-     - 默认 `level = 3`，`windowLog = 20`（1 MB 滑动窗口，可配置范围 `10..22`）。相较原默认 `windowLog = 16`（64 KB，装不下 2 个原始区块）与 `level = 1`，大窗口结合 `level = 3` 的匹配深度可实现跨区块字典复用，显著消除纯区块反胀并进一步压低混合下行流量，同时编码耗时仍明显快于 `libdeflate` 6。
-     - 窗口仅通过 `ctx.setWindowLog(windowLog)` 与 `dctx.setLongMax(windowLog)` 配置，不启用 LDM；切服重置窗口后显式重设参数；协商阶段将 `NegotiatePayload` 与配置快照固化，免疫 `/netopt reload` 期间的窗口不一致。
-     - **自适应低延迟降级**：当待压缩批缓冲或队列积压超过高水位（48 KB）时，动态切换至 `level = -1`（Zstd fast 模式）优先保低延迟；回落后恢复默认等级 `3`。
+   - **大小包双流分流参数（v3 默认启用，阈值 `8192 B`）**：
+     - **小包流（`< 8 KiB`）**：默认 `level = 3`，`windowLog = 20`（可配 `10..22`），走无缓存标签微批合帧，兼顾高速与高压缩率，不再被大区块数据冲刷历史字典。
+     - **大包独立流（`>= 8 KiB`）**：先排空前序小包缓冲以保严格 FIFO 顺序，再走独立连接级流式 Zstd（默认 `windowLog = 20`、`level = 6`，推荐配置 `w20–21 / l6–7`），通过 lazy 深搜索消除 Zstd 3 相对 libdeflate 6 的纯区块反胀并跨区块复用窗口；全命中短帧（`< 48 B`）直接明文直发且不推进大包流字典。
+     - 窗口仅通过 `ctx.setWindowLog(windowLog)` 与 `dctx.setLongMax(windowLog)` 配置，不启用 LDM；切服 `FLAG_RESET_DICT` 同步重置小包与大包流并显式重设参数，但**保留**会话/CDC 缓存；协商阶段将 `NegotiatePayload` 与配置快照固化，免疫 `/netopt reload` 期间的参数不一致。
+     - **写回调重入与失败一致性保护**：`NetOptBatchZstdEncoder` 在调用下游 `ctx.write*` 前先行退役旧批次与 Promise 快照（防止同步写完成回调重入 `write()` 丢包）；凡修改了有状态 Zstd 上下文或会话缓存的帧，写出失败或中途抛异常时立即关闭通道防止双端状态漂移。
      - **免压阈值**：S2C 合并后总明文 `< 48 B` 时设 `flags = 0x00` 直接明文发出；C2S 仅单包 `>= 256 B` 时压缩。
-   - 生命周期：在 `channelInactive` / `handlerRemoved` 中幂等 `close()` 释放原生内存。
-2. **`BatchAccumulator`（批帧拼装器）**
+   - 生命周期：在 `channelInactive` / `handlerRemoved` 中幂等 `close()` 释放全部原生内存。
+2. **`FastCdcChunker` & `SessionCacheSender/Receiver`（纯字节内容定义分块缓存）**
+   - 服务端单端采用确定性 SplitMix64 Gear-Hash FastCDC 归一化双掩码切块（默认 `min = 512 B`、`avg = 2048 B`、`max = 8192 B`），零堆分配、不解析任何 Play Packet ID；
+   - 默认单连接槽位数 `16,384`、总内存上限 `32 MiB`、`minEntryBytes = 256`；局部修改后的重访区块仅传输变更片段，未变片段发射紧凑 2-bit `REF` 引用；客户端纯执行端零哈希按槽位重组并 fail-closed 校验所有边界。
+3. **`AdaptiveFlushController`（发包密度自适应动态合帧）**
+   - EventLoop 线程内无锁 2×100ms 滑动窗口估算当前 S2C 发包速率与空闲间隔：低密度或空闲停顿（`>= 120 ms`，跨过 2 个以上 MC Tick）后首包立即使用 `minIntervalMs`（默认 `1 ms`）压低尾延迟，高频突发区间（`60–400 pkt/s`）平滑线性插值至 `maxIntervalMs`（默认 `8 ms`）最大化合帧压缩比；
+   - 静态模式下若同时关闭自适应、外部读完刷出与通道 flush 触发，强制 `1 ms` 硬保底杜绝 `flush-interval-ms = 0` 导致的无限停摆。
+4. **`BatchAccumulator`（批帧拼装器）**
    - 复用每连接一个 Direct `ByteBuf` 作为批缓冲区（初始 4 KB，上限 `maxBatchBytes = 65536`）。
    - 写入每个子包时先写 `VarInt(subLen)` 再拷贝包字节；若只有 1 个子包且触发立即 Flush，则直接跳过 `subLen` 发单包帧（`bit1 = 0`），省去 1–2 字节。
-3. **`BundleTracker`（Bundle 原子性保护）**
+5. **`BundleTracker`（Bundle 原子性保护）**
    - 识别连续成对出现的 `BundleDelimiterPacket` 边界（在 `fabric-server` 侧直接通过包实例判断，在 Velocity 侧结合连接状态或标记位判断），处于 `inBundle == true` 时禁止中途因字节阈值或定时器切帧，确保一个 Bundle 在同一批帧中完整送达。
 
 ---
@@ -151,9 +165,11 @@ pwt-netopt/
   - 断线（`channelInactive`）或切出 `PLAY` 阶段（`setupOutboundProtocol`）时立即清理脏标记并刷出残留包，内置轻量诊断计数（总写出包数、总 flush 次数、平均 `packets / flush`）。
 
 ### 5.3 广播包单 Tick 一次序列化缓存（`BroadcastSerializationCache`）
-- 配置项：`broadcast-cache-enabled = true`、`broadcast-cache-max-entries = 2048`、`broadcast-cache-max-bytes = 16777216`（16 MB 堆外缓存硬上限）。
-- **严格作用域**：仅在服务器主线程、稳定 `PLAY` 阶段、无未完成协议切换、`!packet.isTerminal()` 且命中纯不可变、无玩家私有上下文的广播包白名单（实体位移/速度/转头、单/多方块与方块事件、世界事件、移除实体、卸载区块、计分板/队伍、区块与光照包）时启用；严禁缓存含可变引用（`ItemStack`、`CompoundTag` 等）、第三方 `CustomPayload`、`Bundle` 包或终止包。
-- **零拷贝复用与零泄漏生命周期**：以 `IdentityHashMap<Packet<?>, CacheEntry>`（附带出站 `StreamCodec` 实例校验）为键，首次遇到广播包时编码至 Pooled Direct `ByteBuf` 存入缓存，同 Tick 后续玩家命中时取出 `retainedDuplicate()` 写出至 `HandlerNames.ENCODER` 下游（绕过重复编码，严格遵循 `FLUSH_CONSOLIDATION` 与 `channel.isWritable()` 顺序）；在 `END_SERVER_TICK` 与停服钩子的 `try/finally` 中全量 `release()` 并清空，杜绝跨 Tick 滞留与堆外内存泄漏。
+- 配置项：`broadcast-cache-enabled = false`（默认关闭以零额外主线程开销，且 `send-mode = "VANILLA"` 时强制跳过）、`broadcast-cache-max-entries = 2048`、`broadcast-cache-max-bytes = 16777216`（16 MB 堆外缓存硬上限）。
+- **2-Hit 晋升与安全共享上下文**：
+  - 第 1 次见到某广播包实例时仅记录有界轻量哨兵（零 `ByteBuf` 分配、零主线程预编码），避免单接收者包白白消耗主线程 CPU；第 2 次在兼容上下文下见到同一实例时编码一次存入缓存，第 3 次及以后零拷贝复用；
+  - 针对 MC 26.1.2 按连接调用 `CLIENTBOUND_TEMPLATE.bind(...)` 产生不同 `StreamCodec` 实例的情况，当连接无 ViaVersion/Translator 转换层时，按同服 `RegistryAccess` 作用域 + `(protocolId, flow, codec.getClass())` 安全跨连接共享；含转换层或未知上下文时严格退回 `codec` 实例身份校验。
+- **严格作用域与零泄漏生命周期**：仅在服务器主线程、稳定 `PLAY` 阶段、无未完成协议切换、`!packet.isTerminal()` 且命中不可变广播包白名单时启用；每次命中返回 `retainedDuplicate()`，在 `END_SERVER_TICK` 与停服钩子的 `try/finally` 中全量 `release()` 并清空。
 
 ### 5.4 可选 Per-Connection 无锁异步发包管线（`ASYNC_QUEUE` 对照模式）
 - **队列选型**：每连接挂载一个 `MpscUnboundedArrayQueue<OutboundEntry>`（JCTools，`chunkSize = 1024`，软上限 `32,768`）。
@@ -177,7 +193,7 @@ pwt-netopt/
 | **D 类（协议屏障）** | `StartConfiguration`、`FinishConfiguration`、`Disconnect`、`BundleDelimiterPacket` | 插入队列屏障标记，EventLoop 处理到屏障前强制完成前序 Drain，严禁越序。 |
 
 ### 5.6 慢连接背压保护（`ASYNC_QUEUE` 模式）
-- 单连接队列积压 `> 16,384` 包或待发字节 `> 4 MB` 时，进入背压保护态：仅对该慢连接丢弃可恢复的低优包（`WORLD_FX` 粒子/音效、非玩家自身的低优先 `ENTITY_VELOCITY`），并记录告警指标，**绝不阻塞主线程**；达到硬上限（如 `65,536` 包或持续超限超时）时主动断开异常卡死连接保护全服 Direct Memory。
+- 单连接队列积压 `> 16,384` 包或待发字节 `> 4 MB` 时，进入背压保护态：仅对该慢连接丢弃纯装饰性低优包（`ClientboundLevelParticlesPacket`、`ClientboundSoundPacket`，**严禁丢弃** `ClientboundSetEntityMotionPacket` 等玩家运动/击退同步包），明确向传入的 `ChannelFutureListener` 通知失败并记录告警指标，**绝不阻塞主线程**；同时将 `inBundle` 状态持久化为队列实例字段防止跨多轮 drain 拆散 Bundle；达到硬上限（如 `65,536` 包或持续超限）时主动断开异常卡死连接保护全服 Direct Memory。
 
 ---
 
@@ -203,17 +219,16 @@ pwt-netopt/
   - `handshake-timeout-ms = 3000`
 - 动态管理指令（权限 `netopt.admin`）：`/netopt allow <player>`、`/netopt revoke <player>`、`/netopt reload`、`/netopt status [player]`。
 
-### 7.2 公网微批合帧与低延迟 Flush
-`NetOptBatchZstdEncoder` 挂载在 Velocity 公网连接的原 `compression-encoder` 位置，采用 4 重触发机制兼顾极致压缩与低延迟：
-1. **Tick 对齐即时触发（主力）**：监听后端子服连接的 `channelReadComplete`，后端 `fabric-server` Tick 末一次性写出到达后，立刻对公网连接触发 `flushBatch()`（几乎 **0 ms 额外等待**）。
-2. **P0 即时包触发**：遇到关键低延迟包或协议切换包，立即连同当前批缓冲一起 `ZSTD_e_flush` 写出。
-3. **字节阈值切帧**：普通批缓冲达 `16 KB` 或大包（区块）累计达 `64 KB` 立即切帧写出（处于 `inBundle` 时延后至 Bundle 结束）。
-4. **兜底微批定时器**：`8 ms` 定时 Flush，覆盖非连续包或未装模组的普通后端服。
+### 7.2 公网微批合帧、大小包分流与自适应低延迟 Flush
+`NetOptBatchZstdEncoder` 挂载在 Velocity 公网连接的原 `compression-encoder` 位置，结合 v3 大小包分流与 4 重触发机制兼顾极致压缩与低延迟：
+1. **发包密度自适应动态微批（主力默认）**：默认 `adaptive-flush = true`（`1–8 ms` 动态插值，`low-pps = 60`、`high-pps = 400`、`idle-gap = 120 ms`），发包稀疏或真正空闲首包低至 `1 ms` 快速写出，密集突发（含 50 ms Tick 周期性批次）平滑放宽至 `8 ms` 保高合帧率；静态模式与全部主动刷出均关闭时强制 `1 ms` 下限防停摆。
+2. **字节阈值与大包分流切帧**：小包批缓冲达 `16 KB`（或 `max-batch-bytes = 64 KB`）立即切帧；`>= 8 KiB` 大包先排空前序小包再走独立大包流式 Zstd（默认 `w20 / l6`，推荐 `w20–21 / l6–7`）+ FastCDC 分块缓存（处于 `inBundle` 时仅 `write` 不提前 `flush`）。
+3. **可选后端读完触发（`backend-read-complete-flush`）**：默认 `false` 避免内网 TCP 拆包打碎微批；当确认后端启用稳定的 Tick 合并刷出且追求极限低延迟时可按需开启。
+4. **P0 即时包触发**：遇到关键低延迟信号（`FLUSH_PRIORITY`）或协议切换包，立即连同当前批缓冲一起 `ZSTD_e_flush` 写出。
 
 ### 7.3 内置精简 SQLite 流量统计（替代 `velocity-traffic-stats`）
-- **完全移除 `PacketEvents` 前置依赖**，不再按包类型拆表，直接基于 Netty Handler 精确计量：
-  - **NetOpt 玩家**：在 `NetOptBatchZstdEncoder` / `NetOptFrameDecoder` 内直接记录压缩前 `raw`、压缩后 `wire`、`packets`（批内逻辑包数）与 `frames`（实际公网批帧数）。
-  - **Vanilla Fallback 玩家**：在原版 `compression` 层内外挂极简只读 `ByteBuf.readableBytes()` 计数探针。
+- **完全移除 `PacketEvents` 前置依赖**，不再按包类型拆表，直接基于 Netty Handler 精确计量，并在 `TrafficAggregator` 中引入**事务化待提交重传缓冲**：`flushToDatabase()` 先汇总至 pending 缓冲，仅在 SQLite 事务 commit 成功后清空，写库失败时保留积压并在下次刷盘自动重试（零漏记、零重复入账）。
+- **明确区分口径**：独立统计 `s2c_cache_candidates`、`s2c_cache_candidate_bytes`、`s2c_cache_hits`、`s2c_cache_hit_bytes`、`s2c_cache_evictions`，在 `/netopt status`、`/netopt stats` 与 CSV 导出中分别展示「相对未压缩原包节省」「相对 VANILLA 节省」与「候选大包/分块命中率」。
 - **SQLite (WAL) 表结构**（`plugins/pwt-netopt/traffic-stats.db`）：
   ```sql
   CREATE TABLE IF NOT EXISTS hourly_player_traffic (
@@ -233,12 +248,13 @@ pwt-netopt/
   );
 
   CREATE TABLE IF NOT EXISTS hourly_player_online (
-      hour_ts     INTEGER NOT NULL,
-      server_name TEXT    NOT NULL,
-      player_uuid TEXT    NOT NULL,
-      player_name TEXT    NOT NULL,
-      active_sec  INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (hour_ts, server_name, player_uuid)
+      hour_ts       INTEGER NOT NULL,
+      server_name   TEXT    NOT NULL,
+      player_uuid   TEXT    NOT NULL,
+      protocol_mode TEXT    NOT NULL,
+      player_name   TEXT    NOT NULL,
+      active_sec    INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (hour_ts, server_name, player_uuid, protocol_mode)
   );
   ```
 - **统计指令**：`/netopt stats [server|all] [hours]`（同屏对比 `NETOPT` vs `VANILLA` 压缩比、人均 KB/s、平均每帧合包数）、`/netopt top [server|all] [hours]`、`/netopt player <name> [hours]`、`/netopt export [hours]`。

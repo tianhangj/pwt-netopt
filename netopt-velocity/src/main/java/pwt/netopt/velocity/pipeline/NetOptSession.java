@@ -4,6 +4,7 @@ import com.velocitypowered.api.proxy.Player;
 import io.netty.channel.Channel;
 import pwt.netopt.core.codec.NetOptBatchZstdEncoder;
 import pwt.netopt.core.codec.NetOptCodecConfig;
+import pwt.netopt.core.protocol.NetOptConstants;
 
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -36,7 +37,8 @@ public final class NetOptSession {
             byte announcedCaps,
             byte announcedWindowLog,
             int announcedMaxBatchBytes,
-            NetOptCodecConfig.SessionCacheConfig announcedSessionCache
+            NetOptCodecConfig.SessionCacheConfig announcedSessionCache,
+            byte announcedLargeWindowLog
     ) {
         public NegotiationSnapshot(
                 NetOptCodecConfig codecConfig,
@@ -50,6 +52,25 @@ public final class NetOptSession {
                     announcedWindowLog,
                     announcedMaxBatchBytes,
                     codecConfig != null ? codecConfig.sessionCache() : NetOptCodecConfig.SessionCacheConfig.DISABLED
+            );
+        }
+
+        public NegotiationSnapshot(
+                NetOptCodecConfig codecConfig,
+                byte announcedCaps,
+                byte announcedWindowLog,
+                int announcedMaxBatchBytes,
+                NetOptCodecConfig.SessionCacheConfig announcedSessionCache
+        ) {
+            this(
+                    codecConfig,
+                    announcedCaps,
+                    announcedWindowLog,
+                    announcedMaxBatchBytes,
+                    announcedSessionCache,
+                    codecConfig != null && codecConfig.largePacket().enabled()
+                            ? (byte) codecConfig.largePacket().windowLog()
+                            : (byte) NetOptConstants.DEFAULT_LARGE_WINDOW_LOG
             );
         }
 

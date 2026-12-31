@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PWT · 离线回放对比</title>
+<style>
+:root{color:#172f39;background:#f2f5f4;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;--muted:#516b77;--teal:#067b72;--rust:#b74731}
+body{max-width:1180px;margin:28px auto;padding:0 22px}header{display:flex;align-items:end;justify-content:space-between;flex-wrap:wrap;gap:10px}
+h1,h2,p{margin:.3em 0}h1{font-size:28px}h2{font-size:19px}small,.note{font-size:13px;color:var(--muted)}
+b{color:var(--teal);letter-spacing:.12em}select{font:inherit;color:inherit;background:white;border:1px solid #a6bbba;border-radius:6px;padding:5px 9px;margin:4px}
+section{margin-top:22px;background:white;border:1px solid #d8e3e2;border-radius:12px;padding:18px 22px}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;margin:16px 0}
+strong{font-size:25px;display:block;font-weight:650;line-height:1.4}
+table{font-variant-numeric:tabular-nums;border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap}
+th{font-size:13px;font-weight:500;color:var(--muted)}td,th{border-bottom:1px solid #e2ebea;padding:8px;text-align:right}
+td:first-child,th:first-child{text-align:left}tr.selected{background:#ecf8f6;font-weight:600}.good{color:var(--teal)}.bad{color:var(--rust)}
+.bar{width:96px;height:8px;background:#ebf0f2;display:inline-block;margin-right:12px}.bar i{display:block;background:var(--teal);height:100%}
+.scroll{overflow:auto;margin:10px 0 14px}code{overflow-wrap:anywhere}footer{margin:16px 0}
+</style>
+<header>
+<div><b>PWT NETOPT &nbsp; / &nbsp; REPLAY</b><h1>离线流量回放</h1>
+<div id="files" class="note"></div></div>
+<div><label>方向<select id="direction"><option value="s2c">下行 S2C</option><option value="c2s">上行 C2S</option></select></label>
+<label>场景<select id="scenario"></select></label><label>配置<select id="preset"></select></label></div>
+</header>
+<section>
+<h2 id="heading"></h2><p class="note" id="desc"></p>
+<div id="stats"></div>
+<div class="scroll"><table><thead id="titles"></thead><tbody id="results"></tbody></table></div>
+<p class="note" id="detail"></p><p class="note" id="compare"></p>
+</section>
+<section>
+<h2>各场景的统计拟合与回放结果</h2>
+<p class="note">统计目标仅含 PLAY 和 CUSTOM。载荷不含包 ID。参考流量按相同输入逐包计算 zlib 6，阈值为 256 B。</p>
+<div class="scroll"><table>
+<thead><tr><th>场景</th><th>包数</th><th>包数偏差</th><th>载荷偏差</th><th id="fitwire">参考流量偏差</th><th>zlib KiB</th><th>NetOpt KiB</th><th>节省</th><th>KiB/s</th></tr></thead>
+<tbody id="fits"></tbody></table></div>
+<p class="note">自然地形是未经校准的对照。重访和局部修改是缓存压力测试。上行探针无法可靠配对帧和包，省略与统计线缆值的偏差。</p>
+</section>
+<footer class="note">统计约束下生成的样本。所有场景各自使用新连接。时间为本机编解码中位数，等待为虚拟时钟下的合帧等待。实服延迟、MSPT 和用户重访率需另行测量。<br><code id="digest"></code></footer>
+<script>
+const data=__REPLAY_DATA__;
+const $=id=>document.getElementById(id);
+const names={mean:"平均负载",natural:"自然地形",peak:"实体高峰",explore:"连续探索",revisit:"原样重访",changed:"局部修改",printer:"打印机",quiet:"低流量"};
+const notes={mean:"按全库人均流量缩放至 120 秒。部分区块采用规则地下岩层以拟合压缩难度。",natural:"沿用平均场景的时序和小包，改用随机抽取的未简化区块。",peak:"取单玩家小时平均包率最高的窗口。8 秒内集中回放实体更新。",explore:"按区块发送速率最高的窗口生成 8 秒连续加载，区块不重复。",revisit:"前半程访问一组区块，重置字典后按相同顺序重访，缓存保留。",changed:"重访前在每个区块改动 8 格方块并重新序列化。",printer:"根据打印机上行频率最高的窗口生成请求与回执。",quiet:"低密度玩家窗口，主要为地图和玩家列表更新。"};
+const format=(v,n=1)=>Number(v).toLocaleString("zh-CN",{minimumFractionDigits:n,maximumFractionDigits:n});
+const pct=v=>format(v,2)+"%";
+const delta=(v,b)=>b?(v/b-1)*100:0;
+const bytes=v=>format(v/1024,1);
+const sign=v=>(v>0?"+":"")+pct(v);
+const options=(elem,values,labels={})=>{const old=elem.value;elem.replaceChildren(...values.map(v=>new Option(labels[v]||v,v)));if(values.includes(old))elem.value=old};
+const safe=v=>String(v).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const cells=values=>values.map(v=>"<td>"+v+"</td>").join("");
+const metric=(k,v)=>"<div><small>"+k+"</small><strong>"+v+"</strong></div>";
+const saving=v=>'<span class="'+(v<0?"bad":"good")+'">'+pct(v)+'</span>';
+const trials=[...new Set(data.rows.map(r=>r.trace))];
+options($("scenario"),trials,names);
+$("files").textContent=data.same_file?"基线文件 "+data.current:data.current+"　对照文件 "+data.baseline;
+function render(){
+ const d=$("direction").value, name=$("scenario").value;
+ const rows=data.rows.filter(r=>r.direction===d), local=rows.filter(r=>r.trace===name);
+ options($("preset"),local.map(r=>r.preset));
+ const picked=local.find(r=>r.preset===$("preset").value), ref=local.find(r=>r.preset==="default")||local[0];
+ if(!picked)return;
+ $("heading").textContent=names[name]+" · "+picked.preset;
+ $("desc").textContent=notes[name];
+ $("stats").innerHTML=metric("相较 zlib 节省",saving(picked.vs_zlib_pct))+metric("每秒流量",format(picked.kib_s,2)+" KiB")+metric("缓存字节命中率",+picked.candidates?pct(picked.hit_bytes_pct):"—")+metric("编码吞吐",format(picked.encode_mib_s)+" MiB/s")+metric("P99 合帧等待",picked.p99_wait_ms+" ms");
+ $("titles").innerHTML="<tr>"+["配置","线缆 KiB","相较 zlib 节省","编码 ms","解码 ms","包 / 帧","命中字节占比","淘汰","缓存峰值 MiB"].map(v=>"<th>"+v+"</th>").join("")+"</tr>";
+ const max=Math.max(...local.map(r=>+r.wire_bytes));
+ $("results").innerHTML=local.map(r=>'<tr class="'+(r===picked?"selected":"")+'">'+cells([safe(r.preset),'<span class="bar"><i style="width:'+100*r.wire_bytes/max+'%"></i></span>'+bytes(r.wire_bytes),saving(r.vs_zlib_pct),format(r.encode_ms,2),format(r.decode_ms,2),format(r.packets_frame,2),+r.candidates?pct(r.hit_bytes_pct):"—",format(r.evictions,0),format(r.peak_cache_bytes/1048576,2)])+"</tr>").join("");
+ $("detail").textContent=(d==="s2c"?"大包":"上行")+" Zstd 等级 "+picked.level+"，窗口 log "+picked.window_log+"，CDC 目标 "+picked.cdc_avg+" B，缓存上限 "+picked.cache_mib+" MiB。每项 "+picked.iterations+" 轮，JDK "+picked.jdk+"。";
+ const within="相较同轮 "+ref.preset+"，线缆 "+sign(delta(picked.wire_bytes,ref.wire_bytes))+"，编码耗时 "+sign(delta(picked.encode_ms,ref.encode_ms))+"。";
+ const prior="相较对照文件中的 "+picked.reference+"，线缆 "+sign(picked.delta_wire_bytes_pct)+"，编码耗时 "+sign(picked.delta_encode_ms_pct)+"，解码耗时 "+sign(picked.delta_decode_ms_pct)+"。";
+ $("compare").textContent=(picked!==ref?within:"")+(!data.same_file&&picked.reference_run==="prior"?prior:"");
+ $("fits").innerHTML=rows.filter(r=>r.preset===picked.preset).map(r=>{
+  const a=data.fit.find(f=>f.trace===r.trace&&f.direction===d);
+  return '<tr class="'+(r===picked?"selected":"")+'">'+cells([names[r.trace],format(a.packets,0),sign(delta(a.packets,a.target_packets)),sign(delta(a.payload,a.target_payload)),d==="s2c"?sign(delta(a.zlib_wire,a.target_wire)):"—",bytes(r.zlib_bytes),bytes(r.wire_bytes),saving(r.vs_zlib_pct),format(r.kib_s,2)])+"</tr>";
+ }).join("");
+ $("digest").textContent="SHA-256  "+picked.sha256;
+}
+for(const id of ["scenario","direction","preset"])$(id).addEventListener("change",render);
+render();
+</script>
+</html>

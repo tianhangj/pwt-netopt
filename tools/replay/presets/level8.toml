@@ -1,0 +1,17 @@
+# 大包限带宽且 CPU 有余量时使用。将对应键合并到 Velocity 已有配置，同名表只保留一次。
+[large-packet]
+enabled = true
+threshold-bytes = 8192
+window-log = 20
+level = 8
+cdc-enabled = true
+cdc-min-chunk-bytes = 512
+cdc-avg-chunk-bytes = 2048
+cdc-max-chunk-bytes = 8192
+
+[cache]
+enabled = true
+max-slots = 16384
+max-cache-mb = 32
+min-entry-bytes = 256
+max-entry-bytes = 524288

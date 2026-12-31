@@ -15,4 +15,18 @@ public interface TrafficObserver {
 
     default void onS2cCacheEvent(long rawBytes, boolean hit) {
     }
+
+    default void onS2cCacheEvent(long rawBytes, boolean hit, boolean store, int evictedCount, boolean largeCandidate) {
+        onS2cCacheEvent(rawBytes, hit);
+    }
+
+    default void onS2cLargePacket(
+            long rawBytes,
+            long wireBytes,
+            int chunkCount,
+            int hitChunks,
+            int storeChunks,
+            int evictedSlots
+    ) {
+    }
 }

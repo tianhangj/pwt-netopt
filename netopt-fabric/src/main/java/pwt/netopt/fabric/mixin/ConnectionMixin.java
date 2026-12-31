@@ -19,6 +19,8 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import pwt.netopt.core.codec.NetOptBatchZstdEncoder;
+import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.fabric.NetOptFabricMod;
 import pwt.netopt.fabric.config.NetOptFabricConfig;
 import pwt.netopt.fabric.network.ConnectionDuck;
@@ -26,6 +28,7 @@ import pwt.netopt.fabric.server.AsyncSendQueue;
 import pwt.netopt.fabric.server.FlushConsolidator;
 
 import java.nio.channels.ClosedChannelException;
+import java.util.Locale;
 import java.util.Queue;
 import java.util.function.Consumer;
 
@@ -83,6 +86,9 @@ public abstract class ConnectionMixin implements ConnectionDuck {
 
     @Unique
     private volatile boolean netopt$active;
+
+    @Unique
+    private volatile int netopt$translatorCheckState; // 0 = unchecked, 1 = no translator, 2 = translator present
 
     @Override
     public Channel netopt$getChannel() {
@@ -157,7 +163,9 @@ public abstract class ConnectionMixin implements ConnectionDuck {
         // 切换出站协议前先退出 PLAY 优化入口，清理待刷标记并确保旧阶段无残留未刷包
         this.netopt$playOutbound = false;
         this.netopt$protocolSwitching = true;
+        this.netopt$translatorCheckState = 0;
         this.netopt$outboundProtocol = protocolInfo;
+        netopt$setEncoderImmediateFlush(true);
         FlushConsolidator fc = this.netopt$flushConsolidator;
         if (fc != null) {
             fc.flushBeforeProtocolSwitch(this.channel);
@@ -171,8 +179,25 @@ public abstract class ConnectionMixin implements ConnectionDuck {
     @Inject(method = "setupOutboundProtocol", at = @At("RETURN"))
     private void netopt$afterOutboundProtocolChange(ProtocolInfo<?> protocolInfo, CallbackInfo ci) {
         this.netopt$outboundProtocol = protocolInfo;
+        this.netopt$translatorCheckState = 0;
         this.netopt$protocolSwitching = false;
-        this.netopt$playOutbound = protocolInfo != null && protocolInfo.id() == ConnectionProtocol.PLAY;
+        boolean enteringPlay = protocolInfo != null && protocolInfo.id() == ConnectionProtocol.PLAY;
+        this.netopt$playOutbound = enteringPlay;
+        if (enteringPlay) {
+            netopt$setEncoderImmediateFlush(false);
+        }
+    }
+
+    @Unique
+    private void netopt$setEncoderImmediateFlush(boolean immediate) {
+        Channel ch = this.channel;
+        if (ch == null || !ch.isActive()) {
+            return;
+        }
+        var handler = ch.pipeline().get(NetOptConstants.HANDLER_FRAME_ENCODER);
+        if (handler instanceof NetOptBatchZstdEncoder encoder) {
+            encoder.setImmediateFlushMode(immediate);
+        }
     }
 
     @Inject(method = "setupCompression", at = @At("HEAD"), cancellable = true)
@@ -239,7 +264,9 @@ public abstract class ConnectionMixin implements ConnectionDuck {
         }
 
         boolean useConsolidation = cfg.sendMode() == NetOptFabricConfig.SendMode.FLUSH_CONSOLIDATION;
-        boolean tryBroadcastCache = cfg.broadcastCacheEnabled() && !packet.isTerminal();
+        boolean tryBroadcastCache = cfg.broadcastCacheEnabled()
+                && cfg.sendMode() != NetOptFabricConfig.SendMode.VANILLA
+                && !packet.isTerminal();
         if (!useConsolidation && !tryBroadcastCache) {
             return;
         }
@@ -248,10 +275,11 @@ public abstract class ConnectionMixin implements ConnectionDuck {
             this.flushQueue();
         }
 
-        // 3. 广播包单 Tick 一次序列化缓存（仅主线程 + PLAY + 无未完成协议切换 + 严格白名单）
+        // 3. 广播包单 Tick 一次序列化缓存（仅主线程 + PLAY + 非 VANILLA + 无未完成协议切换 + 严格白名单 + 2-Hit 晋升）
         if (tryBroadcastCache) {
+            Object shareScope = netopt$resolveBroadcastShareScope(ch);
             ByteBuf cachedDup = NetOptFabricMod.getBroadcastCache()
-                    .getOrEncode(packet, ch.alloc(), this.netopt$outboundProtocol);
+                    .getOrEncode(packet, ch.alloc(), this.netopt$outboundProtocol, shareScope);
             if (cachedDup != null) {
                 if (useConsolidation) {
                     FlushConsolidator consolidator = netopt$getOrCreateFlushConsolidator();
@@ -283,6 +311,24 @@ public abstract class ConnectionMixin implements ConnectionDuck {
     }
 
     @Unique
+    private Object netopt$resolveBroadcastShareScope(Channel ch) {
+        int state = this.netopt$translatorCheckState;
+        if (state == 0) {
+            boolean hasTranslator = false;
+            for (String name : ch.pipeline().names()) {
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (lower.contains("via") || lower.contains("translator")) {
+                    hasTranslator = true;
+                    break;
+                }
+            }
+            state = hasTranslator ? 2 : 1;
+            this.netopt$translatorCheckState = state;
+        }
+        return state == 1 ? NetOptFabricMod.getBroadcastShareScope() : null;
+    }
+
+    @Unique
     private static void netopt$writePreEncodedVanilla(Channel channel,
                                                       ByteBuf preEncoded,
                                                       ChannelFutureListener listener,
@@ -301,6 +347,13 @@ public abstract class ConnectionMixin implements ConnectionDuck {
             ChannelHandlerContext encoderCtx = channel.pipeline().context(HandlerNames.ENCODER);
             if (encoderCtx == null || encoderCtx.isRemoved()) {
                 ReferenceCountUtil.release(preEncoded);
+                if (listener != null) {
+                    try {
+                        listener.operationComplete(channel.newFailedFuture(
+                                new IllegalStateException("PacketEncoder handler missing in pipeline")));
+                    } catch (Exception ignored) {
+                    }
+                }
                 return;
             }
             if (listener != null) {
@@ -341,6 +394,7 @@ public abstract class ConnectionMixin implements ConnectionDuck {
     private void netopt$cleanupOnInactive(ChannelHandlerContext ctx, CallbackInfo ci) {
         this.netopt$playOutbound = false;
         this.netopt$protocolSwitching = false;
+        this.netopt$translatorCheckState = 0;
         FlushConsolidator fc = this.netopt$flushConsolidator;
         if (fc != null) {
             this.netopt$flushConsolidator = null;

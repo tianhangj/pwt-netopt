@@ -16,6 +16,7 @@ import pwt.netopt.core.codec.NetOptBatchZstdEncoder;
 import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.codec.NetOptFrameDecoder;
 import pwt.netopt.core.protocol.AckPayload;
+import pwt.netopt.core.protocol.NegotiateParamsPayload;
 import pwt.netopt.core.protocol.NegotiatePayload;
 import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.core.protocol.NetOptSignal;
@@ -353,27 +354,34 @@ class PipelineSwitcherTest {
             TrafficAggregator agg = new TrafficAggregator(storage, logger);
             NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, true);
 
-            // 服务端配置 2048 槽 / 32 MB，客户端回报上限 512 槽 / 16 MB -> 最终交集 512 槽 / 16 MB
+            // 服务端配置 2048 槽 / 32 MB，首条 negotiate_v1 严格 6 字节，客户端回报上限 512 槽 / 16 MB，
+            // 服务端经 params_v2 下发最终交集 512 槽 / 16 MB
             var serverCache = NetOptCodecConfig.SessionCacheConfig.of(2048, 32 * 1024 * 1024, 4096, 512 * 1024);
             NetOptCodecConfig serverBase = NetOptCodecConfig.defaultS2c(true, true, serverCache);
             NegotiatePayload neg = NegotiatePayload.create(
                     serverBase.zstdEnabled(), serverBase.windowLog(), serverBase.maxBatchBytes(), serverBase.sessionCache());
-            NegotiatePayload decodedNeg = NegotiatePayload.fromBytes(neg.toBytes());
+            byte[] negBytes = neg.toBytes();
+            assertEquals(6, negBytes.length);
+            NegotiatePayload decodedNeg = NegotiatePayload.fromBytes(negBytes);
 
             AckPayload ack = new AckPayload(NetOptConstants.PROTOCOL_VERSION, NetOptConstants.CAP_ALL, 512, 16 * 1024 * 1024);
             AckPayload decodedAck = AckPayload.fromBytes(ack.toBytes());
 
-            byte negotiatedCaps = (byte) (decodedNeg.caps() & decodedAck.acceptedCaps());
-            var effectiveCache = decodedNeg.sessionCache()
+            byte negotiatedCaps = (byte) (neg.caps() & decodedAck.acceptedCaps());
+            var effectiveCache = serverBase.sessionCache()
                     .intersectClientLimits(decodedAck.maxSlots(), decodedAck.maxCacheBytes());
             assertTrue(effectiveCache.enabled());
             assertEquals(512, effectiveCache.maxSlots());
             assertEquals(16 * 1024 * 1024, effectiveCache.maxCacheBytes());
 
+            NegotiateParamsPayload paramsV2 = NegotiateParamsPayload.fromBytes(
+                    new NegotiateParamsPayload(NetOptConstants.PROTOCOL_VERSION, negotiatedCaps, effectiveCache, (byte) 20).toBytes()
+            );
+
             NetOptCodecConfig serverActive = serverBase.withNegotiated(
                     negotiatedCaps, decodedNeg.windowLog(), decodedNeg.maxBatchBytes(), effectiveCache);
             NetOptCodecConfig clientActive = NetOptCodecConfig.fromNegotiatedCaps(
-                    negotiatedCaps, decodedNeg.windowLog(), decodedNeg.maxBatchBytes(), effectiveCache);
+                    paramsV2.negotiatedCaps(), decodedNeg.windowLog(), decodedNeg.maxBatchBytes(), paramsV2.sessionCache());
 
             NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "CachePlayer"));
             session.setCurrentServerName("survival");
@@ -397,6 +405,9 @@ class PipelineSwitcherTest {
             assertTrue(switched.get());
             assertEquals(NetOptSession.State.ACTIVE, session.state());
             assertTrue(session.activeEncoder().isSessionCacheEnabled());
+            assertTrue(session.activeEncoder().isImmediateFlushMode(),
+                    "switchToNetOpt must start in immediateFlushMode during CONFIGURATION until ServerPostConnect");
+            session.activeEncoder().setImmediateFlushMode(false);
 
             EmbeddedChannel clientCh = new EmbeddedChannel(new NetOptFrameDecoder(clientActive, false));
             try {
@@ -432,7 +443,141 @@ class PipelineSwitcherTest {
                 assertEquals(2, row.s2cCacheHits());
                 assertEquals((long) chunk16k.length + chunk80k.length, row.s2cCacheHitBytes());
                 assertEquals(50.0, row.s2cCacheHitRatePct(), 0.01);
+                assertEquals(4, row.s2cCacheCandidates());
+                assertEquals(expectedRaw, row.s2cCacheCandidateBytes());
+                assertEquals(50.0, row.s2cCandidateHitRatePct(), 0.01);
                 assertTrue(row.s2cWire() < expectedRaw);
+            } finally {
+                velocityCh.finishAndReleaseAll();
+                clientCh.finishAndReleaseAll();
+            }
+        }
+    }
+
+    @Test
+    void v3LargeSplitAndCdcNegotiationRecordsCandidateHitAndEvictionMetrics(@TempDir Path tempDir) throws Exception {
+        var logger = LoggerFactory.getLogger("test-v3-cdc");
+        try (SqliteTrafficStorage storage = new SqliteTrafficStorage(tempDir, logger)) {
+            storage.init();
+            TrafficAggregator agg = new TrafficAggregator(storage, logger);
+            NetOptPipelineSwitcher switcher = new NetOptPipelineSwitcher(logger, agg, true);
+
+            // 服务端 32 KiB 缓存，客户端通过 ack_v1 收紧为 16 KiB（可装下 12 KiB largeA，发 48 KiB largeB 时触发多槽字节驱逐）
+            var serverCache = NetOptCodecConfig.SessionCacheConfig.of(64, 32 * 1024, 256, 8192);
+            var serverLarge = new NetOptCodecConfig.LargePacketConfig(true, 8192, 20, 6, true, 512, 2048, 8192);
+            NetOptCodecConfig serverBase = NetOptCodecConfig.defaultS2c(true, true, serverCache)
+                    .withLargePacket(serverLarge)
+                    .withAdaptiveFlush(NetOptCodecConfig.AdaptiveFlushConfig.DEFAULT);
+
+            NegotiatePayload neg = NegotiatePayload.create(
+                    serverBase.zstdEnabled(),
+                    serverBase.windowLog(),
+                    serverBase.maxBatchBytes(),
+                    serverBase.sessionCache(),
+                    serverBase.largePacket()
+            );
+            byte[] negWire = neg.toBytes();
+            assertEquals(6, negWire.length, "v3 negotiate_v1 must keep 6-byte wire format");
+            NegotiatePayload decodedNeg = NegotiatePayload.fromBytes(negWire);
+            assertTrue(decodedNeg.supportsLargeSplit());
+            assertTrue(decodedNeg.supportsCdcCache());
+            assertTrue(decodedNeg.supportsExtParams());
+
+            var snapshot = new NetOptSession.NegotiationSnapshot(
+                    serverBase,
+                    neg.caps(),
+                    neg.windowLog(),
+                    neg.maxBatchBytes(),
+                    neg.sessionCache(),
+                    neg.largeWindowLog()
+            );
+
+            AckPayload ack = AckPayload.fromBytes(
+                    new AckPayload(NetOptConstants.PROTOCOL_VERSION, NetOptConstants.CAP_ALL, 64, 16 * 1024).toBytes()
+            );
+            byte negotiatedCaps = (byte) (snapshot.announcedCaps() & ack.acceptedCaps());
+            var effectiveCache = snapshot.announcedSessionCache().intersectClientLimits(ack.maxSlots(), ack.maxCacheBytes());
+            assertTrue(effectiveCache.enabled());
+
+            NegotiateParamsPayload paramsV2 = NegotiateParamsPayload.fromBytes(
+                    new NegotiateParamsPayload(
+                            NetOptConstants.PROTOCOL_VERSION,
+                            negotiatedCaps,
+                            effectiveCache,
+                            snapshot.announcedLargeWindowLog()
+                    ).toBytes()
+            );
+
+            NetOptCodecConfig serverActive = snapshot.codecConfig().withNegotiated(
+                    negotiatedCaps,
+                    snapshot.announcedWindowLog(),
+                    snapshot.announcedMaxBatchBytes(),
+                    effectiveCache,
+                    snapshot.announcedLargeWindowLog()
+            );
+            NetOptCodecConfig clientActive = NetOptCodecConfig.fromNegotiatedCaps(
+                    paramsV2.negotiatedCaps(),
+                    decodedNeg.windowLog(),
+                    decodedNeg.maxBatchBytes(),
+                    paramsV2.sessionCache(),
+                    paramsV2.largeWindowLog()
+            );
+
+            NetOptSession session = new NetOptSession(fakePlayer(UUID.randomUUID(), "CdcPlayer"));
+            session.setCurrentServerName("survival");
+            session.setNegotiationSnapshot(snapshot);
+            session.setAcceptedCaps(negotiatedCaps);
+            session.setNegotiatedSessionCache(effectiveCache);
+
+            EmbeddedChannel velocityCh = new EmbeddedChannel();
+            velocityCh.freezeTime();
+            velocityCh.pipeline().addLast("frame-decoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("frame-encoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("compression-decoder", new ChannelHandlerAdapter() {});
+            velocityCh.pipeline().addLast("compression-encoder", new ChannelHandlerAdapter() {});
+
+            AtomicBoolean switched = new AtomicBoolean(false);
+            switcher.switchToNetOpt(velocityCh, session, serverActive, () -> switched.set(true));
+            velocityCh.runPendingTasks();
+            assertTrue(switched.get());
+
+            EmbeddedChannel clientCh = new EmbeddedChannel(new NetOptFrameDecoder(clientActive, false));
+            try {
+                java.util.Random rng = new java.util.Random(9001L);
+                byte[] largeA = new byte[12 * 1024];
+                byte[] largeB = new byte[48 * 1024];
+                rng.nextBytes(largeA);
+                rng.nextBytes(largeB);
+
+                // 发送 largeA 两次（第二次命中），再发送 largeB（超过 16 个槽位触发驱逐）
+                for (byte[] pkt : List.of(largeA, largeA, largeB)) {
+                    velocityCh.writeOutbound(Unpooled.wrappedBuffer(pkt));
+                    ByteBuf wire;
+                    while ((wire = velocityCh.readOutbound()) != null) {
+                        clientCh.writeInbound(wire);
+                    }
+                    ByteBuf restored = clientCh.readInbound();
+                    assertNotNull(restored);
+                    byte[] actual = new byte[restored.readableBytes()];
+                    restored.readBytes(actual);
+                    restored.release();
+                    assertArrayEquals(pkt, actual);
+                }
+
+                agg.flushToDatabase();
+                var row = storage.queryModeComparison("survival", 0).getFirst();
+                long expectedRaw = 2L * largeA.length + largeB.length;
+                assertEquals(expectedRaw, row.s2cRaw());
+                // FastCDC 尾块若小于 minEntryBytes(256B) 会走 PLAIN 明文块而不计入候选字节
+                assertTrue(row.s2cCacheCandidateBytes() >= expectedRaw - 3L * 256L
+                                && row.s2cCacheCandidateBytes() <= expectedRaw,
+                        "candidateBytes should match non-tail CDC bytes: " + row.s2cCacheCandidateBytes());
+                assertTrue(row.s2cCacheHits() > 0, "second largeA must produce CDC cache hits");
+                assertTrue(row.s2cCacheHitBytes() >= largeA.length - 256L && row.s2cCacheHitBytes() <= largeA.length,
+                        "second largeA should hit all cached CDC chunks: " + row.s2cCacheHitBytes());
+                assertTrue(row.s2cCacheEvictions() > 0, "small 16-slot cache must report evictions when largeB overflows");
+                assertEquals(row.s2cCacheHitBytes() * 100.0 / row.s2cCacheCandidateBytes(),
+                        row.s2cCandidateHitRatePct(), 0.01);
             } finally {
                 velocityCh.finishAndReleaseAll();
                 clientCh.finishAndReleaseAll();

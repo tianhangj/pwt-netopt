@@ -14,6 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.codec.ZstdNativeAvailability;
+import pwt.netopt.core.protocol.NegotiateParamsPayload;
 import pwt.netopt.core.protocol.NegotiatePayload;
 import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.fabric.config.NetOptFabricConfig;
@@ -37,6 +38,7 @@ public final class NetOptFabricMod implements ModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
     private static final Set<AsyncSendQueue> ACTIVE_QUEUES = ConcurrentHashMap.newKeySet();
     private static volatile NetOptFabricConfig config;
+    private static volatile Object broadcastShareScope;
     private static volatile BroadcastSerializationCache broadcastCache = new BroadcastSerializationCache(
             NetOptFabricConfig.DEFAULT_BROADCAST_CACHE_MAX_ENTRIES,
             NetOptFabricConfig.DEFAULT_BROADCAST_CACHE_MAX_BYTES
@@ -52,9 +54,11 @@ public final class NetOptFabricMod implements ModInitializer {
         }
         broadcastCache = new BroadcastSerializationCache(config);
 
-        // 注册 CONFIGURATION 阶段 4 个握手载荷
+        // 注册 CONFIGURATION 阶段握手载荷（含 versioned params_v2）
         PayloadTypeRegistry.clientboundConfiguration().register(
                 NetOptPayloads.NEGOTIATE_TYPE, NetOptPayloads.NegotiateCustomPayload.STREAM_CODEC);
+        PayloadTypeRegistry.clientboundConfiguration().register(
+                NetOptPayloads.PARAMS_V2_TYPE, NetOptPayloads.ParamsV2CustomPayload.STREAM_CODEC);
         PayloadTypeRegistry.serverboundConfiguration().register(
                 NetOptPayloads.ACK_TYPE, NetOptPayloads.AckCustomPayload.STREAM_CODEC);
         PayloadTypeRegistry.clientboundConfiguration().register(
@@ -62,11 +66,17 @@ public final class NetOptFabricMod implements ModInitializer {
         PayloadTypeRegistry.serverboundConfiguration().register(
                 NetOptPayloads.SWITCH_READY_TYPE, NetOptPayloads.SwitchReadyCustomPayload.STREAM_CODEC);
 
-        // 绑定服务器主线程并在 Tick 末统一执行 Flush 合并与广播缓存全量释放（严禁跨 Tick 滞留）
-        ServerLifecycleEvents.SERVER_STARTING.register(server ->
-                broadcastCache.setMainThread(server.getRunningThread()));
-        ServerTickEvents.START_SERVER_TICK.register(server ->
-                broadcastCache.setMainThread(Thread.currentThread()));
+        // 绑定服务器主线程与共享注册表作用域，并在 Tick 末统一执行 Flush 合并与广播缓存全量释放（严禁跨 Tick 滞留）
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            broadcastShareScope = server.registryAccess();
+            broadcastCache.setMainThread(server.getRunningThread());
+        });
+        ServerTickEvents.START_SERVER_TICK.register(server -> {
+            if (broadcastShareScope == null) {
+                broadcastShareScope = server.registryAccess();
+            }
+            broadcastCache.setMainThread(Thread.currentThread());
+        });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             try {
                 FlushConsolidator.flushAllDirty();
@@ -81,11 +91,13 @@ public final class NetOptFabricMod implements ModInitializer {
             try {
                 FlushConsolidator.flushAllDirty();
             } finally {
+                broadcastShareScope = null;
                 broadcastCache.clearAndRelease();
                 broadcastCache.setMainThread(null);
             }
         });
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+            broadcastShareScope = null;
             broadcastCache.clearAndRelease();
             broadcastCache.setMainThread(null);
         });
@@ -93,7 +105,7 @@ public final class NetOptFabricMod implements ModInitializer {
         // STANDALONE 直连模式：注册服务端 CONFIGURATION 握手逻辑
         registerStandaloneHandshake();
 
-        LOGGER.info("[pwt-netopt] Fabric 模块已初始化 (mode={}, sendMode={}, flushThreshold={}, broadcastCache={}, windowLog={}, level={}, zstd={}, sessionCache={}({}slots/{}MB))",
+        LOGGER.info("[pwt-netopt] Fabric 模块已初始化 (mode={}, sendMode={}, flushThreshold={}, broadcastCache={}, windowLog={}, level={}, zstd={}, largeSplit={}, cdc={}, sessionCache={}({}slots/{}MB))",
                 config.serverMode(),
                 config.sendMode(),
                 config.flushConsolidationThreshold(),
@@ -101,6 +113,8 @@ public final class NetOptFabricMod implements ModInitializer {
                 config.codecConfig().windowLog(),
                 config.codecConfig().compressionLevel(),
                 ZstdNativeAvailability.isAvailable(),
+                config.largeSplitEnabled(),
+                config.cdcCacheEnabled(),
                 config.cacheEnabled(),
                 config.cacheMaxSlots(),
                 config.cacheMaxMb());
@@ -139,18 +153,33 @@ public final class NetOptFabricMod implements ModInitializer {
                 ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(null);
                 return;
             }
+            boolean useExtParams = (negotiated & NetOptConstants.CAP_EXT_PARAMS) != 0;
             NetOptCodecConfig.SessionCacheConfig effectiveCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
             if ((negotiated & NetOptConstants.CAP_SESSION_CACHE) != 0 && snapshot.announcedSessionCache().enabled()) {
-                effectiveCache = snapshot.announcedSessionCache()
-                        .intersectClientLimits(ack.maxSlots(), ack.maxCacheBytes());
+                effectiveCache = useExtParams
+                        ? snapshot.announcedSessionCache().intersectClientLimits(ack.maxSlots(), ack.maxCacheBytes())
+                        : snapshot.announcedSessionCache().intersectLegacyV2Client(ack.maxSlots(), ack.maxCacheBytes());
                 if (!effectiveCache.enabled()) {
                     negotiated = (byte) (negotiated & ~NetOptConstants.CAP_SESSION_CACHE);
                 }
             } else {
                 negotiated = (byte) (negotiated & ~NetOptConstants.CAP_SESSION_CACHE);
             }
+            if ((negotiated & NetOptConstants.CAP_LARGE_SPLIT) == 0
+                    || (negotiated & NetOptConstants.CAP_SESSION_CACHE) == 0) {
+                negotiated = (byte) (negotiated & ~NetOptConstants.CAP_CDC_CACHE);
+            }
             ch.attr(StandaloneKeys.NEGOTIATED_CAPS).set(negotiated);
             ch.attr(StandaloneKeys.NEGOTIATED_CACHE).set(effectiveCache);
+            if (useExtParams) {
+                NegotiateParamsPayload paramsPayload = new NegotiateParamsPayload(
+                        NetOptConstants.PROTOCOL_VERSION,
+                        negotiated,
+                        effectiveCache,
+                        snapshot.largeWindowLog()
+                );
+                context.responseSender().sendPacket(new NetOptPayloads.ParamsV2CustomPayload(paramsPayload));
+            }
             context.responseSender().sendPacket(NetOptPayloads.SwitchCustomPayload.INSTANCE);
         });
 
@@ -169,7 +198,7 @@ public final class NetOptFabricMod implements ModInitializer {
                 return;
             }
             NetOptCodecConfig activeCfg = snapshot.codecSnapshot().withNegotiated(
-                    caps, snapshot.windowLog(), snapshot.maxBatchBytes(), negotiatedCache);
+                    caps, snapshot.windowLog(), snapshot.maxBatchBytes(), negotiatedCache, snapshot.largeWindowLog());
             NetOptPipelineHelper.switchServerPipeline(ch, activeCfg, config.debugPipeline());
             Connection conn = extractConnectionFromListener(context.packetListener());
             if (conn instanceof ConnectionDuck duck) {
@@ -196,10 +225,11 @@ public final class NetOptFabricMod implements ModInitializer {
             }
             NetOptCodecConfig base = config.codecConfig();
             NegotiatePayload neg = NegotiatePayload.create(
-                    base.zstdEnabled(), base.windowLog(), base.maxBatchBytes(), base.sessionCache());
+                    base.zstdEnabled(), base.windowLog(), base.maxBatchBytes(), base.sessionCache(), base.largePacket());
             ch.attr(StandaloneKeys.MOD_VERIFIED).set(Boolean.FALSE);
             ch.attr(StandaloneKeys.NEGOTIATION_SNAPSHOT).set(
-                    new StandaloneNegotiation(base, neg.caps(), neg.windowLog(), neg.maxBatchBytes(), neg.sessionCache()));
+                    new StandaloneNegotiation(
+                            base, neg.caps(), neg.windowLog(), neg.maxBatchBytes(), neg.sessionCache(), neg.largeWindowLog()));
             ServerConfigurationNetworking.send(handler, new NetOptPayloads.NegotiateCustomPayload(neg));
 
             if (config.standaloneRequired()) {
@@ -247,6 +277,10 @@ public final class NetOptFabricMod implements ModInitializer {
         return broadcastCache;
     }
 
+    public static Object getBroadcastShareScope() {
+        return broadcastShareScope;
+    }
+
     public static void registerQueue(AsyncSendQueue queue) {
         ACTIVE_QUEUES.add(queue);
     }
@@ -260,7 +294,8 @@ public final class NetOptFabricMod implements ModInitializer {
             byte announcedCaps,
             byte windowLog,
             int maxBatchBytes,
-            NetOptCodecConfig.SessionCacheConfig announcedSessionCache
+            NetOptCodecConfig.SessionCacheConfig announcedSessionCache,
+            byte largeWindowLog
     ) {}
 
     private static final class StandaloneKeys {

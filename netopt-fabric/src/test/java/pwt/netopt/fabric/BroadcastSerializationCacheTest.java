@@ -71,13 +71,16 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 验证 {@link BroadcastSerializationCache}：
  * <ul>
- *   <li>同一广播包实例在单 Tick 内发往多连接时仅编码一次、其余连接零拷贝命中复用且字节 100% 一致；</li>
- *   <li>条数与堆外字节上限保护（超限跳过缓存回退原路径）；</li>
- *   <li>Tick 末全量 {@code clearAndRelease()} 后 {@code refCnt == 0} 零泄漏（PARANOID 级验证）；</li>
- *   <li>非白名单包（可变 ItemStack / 第三方 CustomPayload / Bundle / 玩家私有包）、终止包、非 PLAY 阶段与非主线程调用绝对跳过。</li>
+ *   <li>2-Hit 晋升：跨 32 个独立 {@code CLIENTBOUND_TEMPLATE.bind(...)} 实例共享同一 {@code shareScope} 时，
+ *       第 1 次跳过预编码、第 2 次编码 1 次、剩余 30 次零拷贝命中，且 32 路输出 100% 字节一致；</li>
+ *   <li>单接收者唯一包零编码（{@code misses == 0, activeEntries == 0, activeBytes == 0}）；</li>
+ *   <li>{@code shareScope == null}（模拟 ViaVersion）或不同 {@code shareScope}（不同注册表）严格拒绝复用（{@code skipsCodecMismatch}）；</li>
+ *   <li>条数与堆外字节上限保护、Tick 末全量 {@code clearAndRelease()} 后 {@code refCnt == 0} 零泄漏；</li>
+ *   <li>非白名单包、终止包、非 PLAY 阶段与非主线程调用绝对跳过。</li>
  * </ul>
  */
 class BroadcastSerializationCacheTest {
+    private static RegistryAccess sharedRegistry;
     private static ProtocolInfo<ClientGamePacketListener> playProtocol;
     private static ProtocolInfo<ClientGamePacketListener> secondPlayProtocol;
 
@@ -85,9 +88,9 @@ class BroadcastSerializationCacheTest {
     static void bootstrapMinecraft() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
-        RegistryAccess reg = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
-        playProtocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(reg));
-        secondPlayProtocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(reg));
+        sharedRegistry = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+        playProtocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(sharedRegistry));
+        secondPlayProtocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(sharedRegistry));
     }
 
     private static ByteBuf rootBuffer(ByteBuf buf) {
@@ -130,10 +133,10 @@ class BroadcastSerializationCacheTest {
         }
     }
 
-    private static ConnectionDuck simpleDuck(Channel ch) {
+    private static ConnectionDuck simpleDuck(Channel ch, ProtocolInfo<?> proto) {
         return new ConnectionDuck() {
             @Override public Channel netopt$getChannel() { return ch; }
-            @Override public ProtocolInfo<?> netopt$getOutboundProtocol() { return playProtocol; }
+            @Override public ProtocolInfo<?> netopt$getOutboundProtocol() { return proto; }
             @Override public void netopt$directDoSendPacket(Packet<?> packet, ChannelFutureListener listener, boolean flush) {
                 if (flush) ch.writeAndFlush(packet, ch.voidPromise());
                 else ch.write(packet, ch.voidPromise());
@@ -148,7 +151,7 @@ class BroadcastSerializationCacheTest {
     }
 
     @Test
-    void singlePacketBroadcastAcross14ConnectionsHitsCacheAndMatchesVanillaBytes() {
+    void twoHitPromotionAcross32DistinctBoundProtocolsWithSameShareScopeMatchesVanillaBytes() {
         BroadcastSerializationCache cache = new BroadcastSerializationCache(2048, 16 * 1024 * 1024);
         cache.setMainThread(Thread.currentThread());
 
@@ -163,7 +166,8 @@ class BroadcastSerializationCacheTest {
                 new ClientboundSetScorePacket("PWT_Steve", "survival", 12345, Optional.of(Component.literal("Score")), Optional.empty())
         );
 
-        int playerCount = 14;
+        int playerCount = 32;
+        List<ProtocolInfo<ClientGamePacketListener>> protocols = new ArrayList<>(playerCount);
         List<EmbeddedChannel> channels = new ArrayList<>(playerCount);
         List<CaptureDownstream> captures = new ArrayList<>(playerCount);
         List<FlushConsolidator> consolidators = new ArrayList<>(playerCount);
@@ -171,10 +175,15 @@ class BroadcastSerializationCacheTest {
 
         try {
             for (int i = 0; i < playerCount; i++) {
+                // 模拟 MC 26.1.2 ServerConfigurationPacketListenerImpl 为每个连接独立 bind 出的 StreamCodec 实例
+                ProtocolInfo<ClientGamePacketListener> perConnProtocol =
+                        GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(sharedRegistry));
+                protocols.add(perConnProtocol);
+
                 CaptureDownstream cap = new CaptureDownstream();
                 EmbeddedChannel ch = new EmbeddedChannel();
                 ch.pipeline().addLast("capture", cap);
-                ch.pipeline().addLast(HandlerNames.ENCODER, new PacketEncoder<>(playProtocol) {
+                ch.pipeline().addLast(HandlerNames.ENCODER, new PacketEncoder<>(perConnProtocol) {
                     @Override
                     protected void encode(ChannelHandlerContext ctx, Packet<ClientGamePacketListener> msg, ByteBuf out) throws Exception {
                         encoderInvocations.incrementAndGet();
@@ -183,27 +192,39 @@ class BroadcastSerializationCacheTest {
                 });
                 channels.add(ch);
                 captures.add(cap);
-                consolidators.add(new FlushConsolidator(simpleDuck(ch), 256));
+                consolidators.add(new FlushConsolidator(simpleDuck(ch, perConnProtocol), 256));
             }
+            // 确认确实为不同 StreamCodec 实例
+            assertNotSame(protocols.get(0).codec(), protocols.get(1).codec());
 
-            // 模拟同一 Server Tick 内向 14 名玩家广播全部 8 个包
+            // 模拟同一 Server Tick 内向 32 名玩家广播全部 8 个包
             for (Packet<? super ClientGamePacketListener> pkt : broadcasts) {
                 for (int i = 0; i < playerCount; i++) {
                     EmbeddedChannel ch = channels.get(i);
-                    ByteBuf dup = cache.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol);
-                    assertNotNull(dup, "Whitelisted packet should hit/populate cache: " + pkt.getClass().getSimpleName());
-                    assertTrue(consolidators.get(i).sendPreEncoded(ch, dup, null));
+                    ByteBuf dup = cache.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, protocols.get(i), sharedRegistry);
+                    if (i == 0) {
+                        assertNull(dup, "1st recipient must skip pre-encoding (2-hit promotion sentinel)");
+                        assertTrue(consolidators.get(i).sendPacket(ch, pkt, null, false));
+                    } else {
+                        assertNotNull(dup, "2nd+ recipient must promote/hit cache: " + pkt.getClass().getSimpleName());
+                        assertTrue(consolidators.get(i).sendPreEncoded(ch, dup, null));
+                    }
                 }
             }
             FlushConsolidator.flushAllDirty();
 
             BroadcastSerializationCache.CacheStats stats = cache.stats();
-            assertEquals(broadcasts.size(), stats.misses(), "Each unique broadcast packet must be encoded exactly once");
-            assertEquals((long) broadcasts.size() * (playerCount - 1), stats.hits(),
-                    "Remaining 13 connections per packet must hit cache");
-            assertEquals(0, encoderInvocations.get(), "Cached writes must bypass PacketEncoder downstream");
+            assertEquals(broadcasts.size(), stats.firstSeenSkips(), "1st seen per packet must record sentinel only");
+            assertEquals(broadcasts.size(), stats.misses(), "2nd seen per packet must encode exactly once");
+            assertEquals((long) broadcasts.size() * (playerCount - 2), stats.hits(),
+                    "Remaining 30 connections per packet must hit cache");
+            assertEquals(broadcasts.size(), encoderInvocations.get(),
+                    "Only 1st recipient per packet should encode through PacketEncoder");
+            assertEquals(broadcasts.size(), stats.activeEntries());
+            assertTrue(stats.activeBytes() > 0);
+            assertTrue(stats.totalEncodeNanos() >= 0);
 
-            // 验证全部 14 名玩家收到的字节与原版 PacketEncoder 100% 字节级一致
+            // 验证全部 32 名玩家收到的字节与原版 PacketEncoder 100% 字节级一致
             for (int pIdx = 0; pIdx < broadcasts.size(); pIdx++) {
                 byte[] expected = encodeVanilla(broadcasts.get(pIdx));
                 for (int cIdx = 0; cIdx < playerCount; cIdx++) {
@@ -211,11 +232,6 @@ class BroadcastSerializationCacheTest {
                             "Encoded bytes mismatch at packet=" + pIdx + " player=" + cIdx);
                 }
             }
-
-            // 不同 StreamCodec 实例（版本/注册表不同）必须安全跳过，不复用不兼容字节
-            ByteBuf mismatch = cache.getOrEncode(broadcasts.getFirst(), PooledByteBufAllocator.DEFAULT, secondPlayProtocol);
-            assertNull(mismatch, "Different StreamCodec identity must not reuse cached bytes");
-            assertEquals(1, cache.stats().skipsCodecMismatch());
         } finally {
             cache.clearAndRelease();
             assertEquals(0, cache.activeEntries());
@@ -230,15 +246,75 @@ class BroadcastSerializationCacheTest {
     }
 
     @Test
+    void singleRecipientUniquePacketsIncurZeroEncodings() {
+        BroadcastSerializationCache cache = new BroadcastSerializationCache(2048, 16 * 1024 * 1024);
+        cache.setMainThread(Thread.currentThread());
+        try {
+            int count = 64;
+            for (int i = 0; i < count; i++) {
+                Packet<?> uniquePkt = new ClientboundMoveEntityPacket.Pos(5000 + i, (short) i, (short) 1, (short) -1, true);
+                ByteBuf dup = cache.getOrEncode(uniquePkt, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry);
+                assertNull(dup, "Single-recipient packet must not be pre-encoded on 1st sight");
+            }
+            BroadcastSerializationCache.CacheStats stats = cache.stats();
+            assertEquals(count, stats.firstSeenSkips());
+            assertEquals(0, stats.misses(), "Unique single-recipient packets must incur 0 encodings");
+            assertEquals(0, stats.hits());
+            assertEquals(0, stats.activeEntries());
+            assertEquals(0, stats.activeBytes());
+            assertEquals(0, stats.totalEncodeNanos());
+            assertEquals(0, cache.activeEntries());
+            assertEquals(0, cache.activeBytes());
+        } finally {
+            cache.clearAndRelease();
+        }
+    }
+
+    @Test
+    void nullOrDifferentShareScopeStrictlyRefusesReuse() {
+        BroadcastSerializationCache cache = new BroadcastSerializationCache(2048, 16 * 1024 * 1024);
+        cache.setMainThread(Thread.currentThread());
+        Object otherScope = new Object();
+        try {
+            Packet<?> pktScoped = new ClientboundSetEntityMotionPacket(77, new Vec3(0.1, 0.2, 0.3));
+            // 1st + 2nd under sharedRegistry -> promoted into cache
+            assertNull(cache.getOrEncode(pktScoped, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry));
+            ByteBuf encoded = cache.getOrEncode(pktScoped, PooledByteBufAllocator.DEFAULT, secondPlayProtocol, sharedRegistry);
+            assertNotNull(encoded);
+            encoded.release();
+
+            // 模拟 ViaVersion 连接（shareScope == null）：严格拒绝复用
+            assertNull(cache.getOrEncode(pktScoped, PooledByteBufAllocator.DEFAULT, secondPlayProtocol, null));
+            assertNull(cache.getOrEncode(pktScoped, PooledByteBufAllocator.DEFAULT, playProtocol, null));
+            // 模拟不同 RegistryAccess（不同 shareScope）：严格拒绝复用
+            assertNull(cache.getOrEncode(pktScoped, PooledByteBufAllocator.DEFAULT, secondPlayProtocol, otherScope));
+            assertEquals(3, cache.stats().skipsCodecMismatch());
+
+            // 3 参（shareScope == null）严格退化为 codecIdentity ==
+            Packet<?> pktUnscoped = new ClientboundMoveEntityPacket.Pos(88, (short) 1, (short) 2, (short) 3, true);
+            assertNull(cache.getOrEncode(pktUnscoped, PooledByteBufAllocator.DEFAULT, playProtocol));
+            ByteBuf sameCodecDup = cache.getOrEncode(pktUnscoped, PooledByteBufAllocator.DEFAULT, playProtocol);
+            assertNotNull(sameCodecDup, "Same codec identity with null shareScope should promote on 2nd hit");
+            sameCodecDup.release();
+            assertNull(cache.getOrEncode(pktUnscoped, PooledByteBufAllocator.DEFAULT, secondPlayProtocol),
+                    "Different StreamCodec instance with null shareScope must refuse reuse");
+            assertEquals(4, cache.stats().skipsCodecMismatch());
+        } finally {
+            cache.clearAndRelease();
+        }
+    }
+
+    @Test
     void enforcesMaxEntriesAndMaxBytesCapsAndReleasesAllBuffersAtTickEnd() {
-        // 1. 条数上限保护
+        // 1. 条数上限保护（2-Hit 晋升：每个包第 1 次记哨兵，第 2 次编码入缓存）
         BroadcastSerializationCache entryLimited = new BroadcastSerializationCache(3, 1024 * 1024);
         entryLimited.setMainThread(Thread.currentThread());
         List<ByteBuf> heldDups = new ArrayList<>();
         try {
             for (int i = 0; i < 5; i++) {
                 Packet<?> pkt = new ClientboundMoveEntityPacket.Pos(1000 + i, (short) i, (short) 0, (short) 0, true);
-                ByteBuf dup = entryLimited.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol);
+                assertNull(entryLimited.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry));
+                ByteBuf dup = entryLimited.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, secondPlayProtocol, sharedRegistry);
                 if (i < 3) {
                     assertNotNull(dup);
                     assertEquals(1, dup.refCnt(), "Returned retainedDuplicate owns 1 ref");
@@ -278,7 +354,6 @@ class BroadcastSerializationCacheTest {
             int cachedCount = 0;
             int skippedCount = 0;
             for (int i = 0; i < 30; i++) {
-                // 每个计分板包约 60+ B，30 个将超过 1024 B 上限
                 Packet<?> pkt = new ClientboundSetScorePacket(
                         "PWT_Player_" + i,
                         "survival_scoreboard",
@@ -286,7 +361,8 @@ class BroadcastSerializationCacheTest {
                         Optional.of(Component.literal("Display Score Name " + i + " padding_text")),
                         Optional.empty()
                 );
-                ByteBuf dup = byteLimited.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol);
+                assertNull(byteLimited.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry));
+                ByteBuf dup = byteLimited.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, secondPlayProtocol, sharedRegistry);
                 if (dup != null) {
                     cachedCount++;
                     dup.release();
@@ -331,14 +407,18 @@ class BroadcastSerializationCacheTest {
             for (Packet<?> pkt : forbidden) {
                 assertFalse(BroadcastSerializationCache.isCacheable(pkt),
                         "Packet must NOT be cacheable: " + pkt.getClass().getSimpleName());
-                assertNull(cache.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol),
-                        "Forbidden packet must return null: " + pkt.getClass().getSimpleName());
+                assertNull(cache.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry),
+                        "Forbidden packet must return null on 1st call: " + pkt.getClass().getSimpleName());
+                assertNull(cache.getOrEncode(pkt, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry),
+                        "Forbidden packet must return null on 2nd call: " + pkt.getClass().getSimpleName());
             }
 
             // 非 PLAY 阶段（LOGIN / CONFIGURATION）即使传入白名单包也必须跳过
             Packet<?> validPkt = new ClientboundMoveEntityPacket.Pos(1, (short) 1, (short) 0, (short) 0, true);
-            assertNull(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, LoginProtocols.CLIENTBOUND));
-            assertNull(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, ConfigurationProtocols.CLIENTBOUND));
+            assertNull(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, LoginProtocols.CLIENTBOUND, sharedRegistry));
+            assertNull(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, LoginProtocols.CLIENTBOUND, sharedRegistry));
+            assertNull(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, ConfigurationProtocols.CLIENTBOUND, sharedRegistry));
+            assertNull(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, ConfigurationProtocols.CLIENTBOUND, sharedRegistry));
             assertEquals(0, cache.activeEntries());
 
             // 非主线程调用必须直接跳过（零锁安全）
@@ -346,7 +426,8 @@ class BroadcastSerializationCacheTest {
             AtomicReference<ByteBuf> bgResult = new AtomicReference<>();
             Thread bg = new Thread(() -> {
                 try {
-                    bgResult.set(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, playProtocol));
+                    cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry);
+                    bgResult.set(cache.getOrEncode(validPkt, PooledByteBufAllocator.DEFAULT, playProtocol, sharedRegistry));
                 } finally {
                     latch.countDown();
                 }

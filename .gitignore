@@ -64,3 +64,4 @@ refs/
 local.properties
 .env
 .env.*
+.agents/

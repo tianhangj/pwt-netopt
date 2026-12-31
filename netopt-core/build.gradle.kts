@@ -7,6 +7,20 @@ val zstdJniVersion = property("zstd_jni_version") as String
 val slf4jVersion = property("slf4j_version") as String
 val junitBomVersion = property("junit_bom_version") as String
 
+sourceSets.test { java.srcDir(rootProject.file("tools/replay/common")) }
+
+tasks.register<JavaExec>("replay") {
+    group = "verification"
+    description = "Verify and benchmark offline transport traces"
+    classpath = sourceSets.test.get().runtimeClasspath
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    mainClass.set("pwt.netopt.replay.ReplayBenchmark")
+    workingDir = rootDir
+    maxHeapSize = "2g"
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    systemProperty("io.netty.leakDetection.level", providers.gradleProperty("replayLeaks").getOrElse("disabled"))
+}
+
 java {
     toolchain {
         languageVersion.set(JavaLanguageVersion.of(21))

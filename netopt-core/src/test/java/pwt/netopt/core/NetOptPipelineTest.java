@@ -404,7 +404,7 @@ class NetOptPipelineTest {
         assertEquals(3, cfg.compressionLevel());
         assertEquals(3, cfg.fastCompressionLevel());
         assertEquals(20, cfg.windowLog());
-        assertEquals(15, cfg.flushIntervalMs(), "default flush-interval-ms should be 15");
+        assertEquals(8, cfg.flushIntervalMs(), "default flush-interval-ms should be 8");
 
         // withNegotiated 不得将 adaptiveFastWatermarkBytes 截断至 maxBatchBytes，也不得改写 fastCompressionLevel
         NetOptCodecConfig negotiated = cfg.withNegotiated(NetOptConstants.CAP_ALL, 20, 65536);

@@ -77,7 +77,7 @@ public final class NetOptPipelineSwitcher {
                     throw new IllegalStateException("Client channel became inactive before pipeline switch");
                 }
                 ChannelPipeline pipeline = channel.pipeline();
-                removeIfPresent(pipeline, PONG_PROBE_NAME);
+                // 保留 PONG_PROBE_NAME 直至消费迟到的探测 Pong 或 ServerPostConnectEvent 进入 PLAY，避免晚到的哨兵 Pong 泄漏到后端
                 removeVanillaProbes(pipeline);
 
                 if (pipeline.get(NetOptConstants.HANDLER_FRAME_DECODER) != null) {
@@ -112,20 +112,30 @@ public final class NetOptPipelineSwitcher {
 
                     @Override
                     public void onS2cCacheEvent(long rawBytes, boolean hit) {
-                        if (hit) {
-                            aggregator.recordS2cCacheHit(
-                                    session.currentServerName(),
-                                    session.uuid().toString(),
-                                    session.username(),
-                                    "NETOPT",
-                                    rawBytes
-                            );
-                        }
+                        onS2cCacheEvent(rawBytes, hit, !hit, 0, true);
+                    }
+
+                    @Override
+                    public void onS2cCacheEvent(long rawBytes, boolean hit, boolean store, int evictedCount, boolean largeCandidate) {
+                        aggregator.recordS2cCacheEvent(
+                                session.currentServerName(),
+                                session.uuid().toString(),
+                                session.username(),
+                                "NETOPT",
+                                rawBytes,
+                                hit,
+                                store,
+                                evictedCount,
+                                largeCandidate
+                        );
                     }
                 };
 
                 decoder = new NetOptFrameDecoder(codecConfig, true, observer);
                 encoder = new NetOptBatchZstdEncoder(codecConfig, observer);
+                // P1: 切换发生在 CONFIGURATION 阶段，启用即时刷出保障 FinishConfiguration 等控制帧绝不因 0ms 配置卡住，
+                // 进入 PLAY（ServerPostConnectEvent）后再恢复微批策略。
+                encoder.setImmediateFlushMode(true);
 
                 // 分别按入站/出站锚点替换，严格保证双方都在 cipher 明文侧、via/minecraft-codec 外侧
                 List<String> names = pipeline.names();
@@ -175,8 +185,13 @@ public final class NetOptPipelineSwitcher {
 
                 if (debugPipeline && loggedSampleSwitch.compareAndSet(false, true)) {
                     NetOptCodecConfig.SessionCacheConfig sc = codecConfig.sessionCache();
-                    logger.info("[pwt-netopt Debug] 玩家 {} 已切换 Pipeline (sessionCache={}, slots={}, maxMB={}): {}",
+                    NetOptCodecConfig.LargePacketConfig lc = codecConfig.largePacket();
+                    logger.info("[pwt-netopt Debug] 玩家 {} 已切换 Pipeline (largeSplit={} w={} l={} cdc={}, sessionCache={}, slots={}, maxMB={}): {}",
                             session.username(),
+                            lc.enabled(),
+                            lc.windowLog(),
+                            lc.compressionLevel(),
+                            lc.cdcEnabled(),
                             sc.enabled(),
                             sc.maxSlots(),
                             sc.maxCacheBytes() / (1024 * 1024),
@@ -321,11 +336,26 @@ public final class NetOptPipelineSwitcher {
     }
 
     /**
-     * 临时插入 Pong 哨兵拦截器（1-RTT 瞬时判定未装模组原版客户端）。
+     * 临时插入顺序感知的 ACK + Pong 哨兵拦截器（1-RTT 瞬时判定未装模组原版客户端）。
+     * <p>
+     * <ul>
+     *   <li>在 Netty EventLoop 入站路径按字节流顺序记录 {@code pwt_netopt:ack_v1} 已到达（早于 Velocity 异步事件派发），
+     *       避免 ACK 尚未在事件线程执行时被紧随其后的探测 Pong 抢先触发未安装分支误踢；</li>
+     *   <li>始终在代理本地消费匹配的哨兵 Pong（不向后端转发），并在消费后自移除；</li>
+     *   <li>若 ACK 正在处理或后续校验失败，仍由正常 ACK 载荷校验与握手超时兜底。</li>
+     * </ul>
      */
     public void attachPongProbe(Channel channel,
                                 VelocityChannelAccessor accessor,
                                 int magicId,
+                                Runnable onPongReceived) {
+        attachPongProbe(channel, accessor, magicId, NetOptConstants.CHANNEL_ACK, onPongReceived);
+    }
+
+    public void attachPongProbe(Channel channel,
+                                VelocityChannelAccessor accessor,
+                                int magicId,
+                                String ackChannel,
                                 Runnable onPongReceived) {
         if (channel == null || !channel.isActive()) {
             return;
@@ -337,12 +367,20 @@ public final class NetOptPipelineSwitcher {
             ChannelPipeline pipeline = channel.pipeline();
             removeIfPresent(pipeline, PONG_PROBE_NAME);
             ChannelInboundHandlerAdapter probe = new ChannelInboundHandlerAdapter() {
+                private boolean ackSeenOnWire;
+
                 @Override
                 public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+                    if (ackChannel != null && accessor.isPluginMessageForChannel(msg, ackChannel)) {
+                        ackSeenOnWire = true;
+                    }
                     if (accessor.isMatchingPongPacket(msg, magicId)) {
                         removeIfPresent(ctx.pipeline(), PONG_PROBE_NAME);
-                        onPongReceived.run();
-                        // 消费探测 Pong，避免干扰 Velocity 自身会话状态机
+                        // 仅当入站流中尚未出现 ACK 时判定为未装模组；否则仅消费哨兵 Pong，放行异步 ACK 处理
+                        if (!ackSeenOnWire && onPongReceived != null) {
+                            onPongReceived.run();
+                        }
+                        // 消费探测 Pong，避免干扰 Velocity 自身会话状态机或泄漏到后端
                         return;
                     }
                     super.channelRead(ctx, msg);

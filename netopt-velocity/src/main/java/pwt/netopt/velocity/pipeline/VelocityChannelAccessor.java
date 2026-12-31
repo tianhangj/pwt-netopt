@@ -23,6 +23,9 @@ public final class VelocityChannelAccessor {
             "com.velocitypowered.proxy.protocol.packet.PingIdentifyPacket",
             "com.velocitypowered.proxy.protocol.packet.PingPacket"
     };
+    private static final String[] PLUGIN_MESSAGE_PACKET_CANDIDATES = {
+            "com.velocitypowered.proxy.protocol.packet.PluginMessagePacket"
+    };
 
     private final Logger logger;
     private volatile MethodHandle playerGetConnection;
@@ -35,6 +38,10 @@ public final class VelocityChannelAccessor {
     private volatile MethodHandle pingPacketSetId;
     private volatile MethodHandle pingPacketGetId;
     private volatile boolean pingPacketResolved;
+
+    private volatile Class<?> pluginMessagePacketClass;
+    private volatile MethodHandle pluginMessageGetChannel;
+    private volatile boolean pluginMessageResolved;
 
     public VelocityChannelAccessor(Logger logger) {
         this.logger = logger;
@@ -128,6 +135,80 @@ public final class VelocityChannelAccessor {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    /**
+     * 检查是否能够按入站顺序识别 Velocity 内部 {@code PluginMessagePacket}（用于在 Netty 线程先于异步事件派发记录 ACK）。
+     */
+    public boolean supportsOrderedAckProbe() {
+        ensurePluginMessagePacketResolved();
+        return pluginMessagePacketClass != null && pluginMessageGetChannel != null;
+    }
+
+    /**
+     * 判断入站解码后的 Velocity 内部包是否为指定通道名的 {@code PluginMessagePacket}。
+     */
+    public boolean isPluginMessageForChannel(Object msg, String expectedChannel) {
+        if (msg == null || expectedChannel == null) {
+            return false;
+        }
+        Class<?> cls = pluginMessagePacketClass;
+        MethodHandle getChannel = pluginMessageGetChannel;
+        if (cls == null || getChannel == null || !cls.isInstance(msg)) {
+            return false;
+        }
+        try {
+            Object ch = getChannel.invoke(msg);
+            return expectedChannel.equals(ch);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private synchronized void ensurePluginMessagePacketResolved() {
+        if (pluginMessageResolved) {
+            return;
+        }
+        pluginMessageResolved = true;
+        for (String name : PLUGIN_MESSAGE_PACKET_CANDIDATES) {
+            try {
+                Class<?> cls = Class.forName(name, false, getClass().getClassLoader());
+                if (bindPluginMessageClass(cls)) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        logger.info("[pwt-netopt] 未找到 Velocity 内部 PluginMessagePacket，为避免 ACK/Pong 竞态误踢将改用 handshake-timeout-ms 兜底。");
+    }
+
+    /**
+     * 绑定目标插件消息包类（包内可见，供单元测试覆盖方法与私有字段变体）。
+     */
+    synchronized boolean bindPluginMessageClass(Class<?> cls) {
+        MethodHandles.Lookup publicLookup = MethodHandles.publicLookup();
+        MethodHandle getChannel = null;
+        try {
+            getChannel = publicLookup.findVirtual(cls, "getChannel", MethodType.methodType(String.class));
+        } catch (Throwable ignored) {
+        }
+        if (getChannel == null) {
+            try {
+                Field channelField = cls.getDeclaredField("channel");
+                if (channelField.getType() == String.class) {
+                    channelField.setAccessible(true);
+                    getChannel = MethodHandles.lookup().unreflectGetter(channelField);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (getChannel != null) {
+            this.pluginMessagePacketClass = cls;
+            this.pluginMessageGetChannel = getChannel;
+            this.pluginMessageResolved = true;
+            return true;
+        }
+        return false;
     }
 
     private synchronized void ensurePingPacketResolved() {

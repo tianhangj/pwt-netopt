@@ -42,8 +42,8 @@ public final class NetOptFabricConfig {
             # 发送模式: FLUSH_CONSOLIDATION（默认，每 Tick 合并 Flush，零乱序风险）| ASYNC_QUEUE（MPSC 异步队列对照）| VANILLA（原版直通）
             send-mode = "FLUSH_CONSOLIDATION"
             flush-consolidation-threshold = 256
-            # 广播包单 Tick 一次序列化缓存（零拷贝复用 Pooled Direct ByteBuf，Tick 末全量释放）
-            broadcast-cache-enabled = true
+            # 广播包单 Tick 一次序列化缓存（零拷贝复用 Pooled Direct ByteBuf，Tick 末全量释放；默认关闭，按需开启）
+            broadcast-cache-enabled = false
             broadcast-cache-max-entries = 2048
             broadcast-cache-max-bytes = 16777216
             # 以下队列参数仅在 send-mode = "ASYNC_QUEUE" 时生效
@@ -67,13 +67,32 @@ public final class NetOptFabricConfig {
             c2s-compress-threshold = 256
             flush-threshold-bytes = 16384
             max-batch-bytes = 65536
-            flush-interval-ms = 15
+            flush-interval-ms = 8
+            adaptive-flush = true
+            adaptive-flush-min-ms = 1
+            adaptive-flush-max-ms = 8
+            adaptive-flush-low-pps = 60
+            adaptive-flush-high-pps = 400
+            adaptive-flush-idle-gap-ms = 120
+
+            [large-packet]
+            # S2C 大小包分流与 FastCDC 块级去重（v3）
+            enabled = true
+            threshold-bytes = 8192
+            window-log = 20
+            level = 6
+            cdc-enabled = true
+            cdc-min-chunk-bytes = 512
+            cdc-avg-chunk-bytes = 2048
+            cdc-max-chunk-bytes = 8192
 
             [cache]
-            # 客户端（及 STANDALONE 服务端）S2C 会话内大包缓存上限
+            # 客户端（及 STANDALONE 服务端）S2C 会话内大包/块级缓存上限
             enabled = true
-            max-slots = 2048
+            max-slots = 16384
             max-cache-mb = 32
+            min-entry-bytes = 256
+            max-entry-bytes = 524288
             """;
 
     private volatile boolean debugPipeline;
@@ -81,7 +100,7 @@ public final class NetOptFabricConfig {
     private volatile boolean disableBackendCompression = true;
     private volatile SendMode sendMode = SendMode.FLUSH_CONSOLIDATION;
     private volatile int flushConsolidationThreshold = DEFAULT_FLUSH_CONSOLIDATION_THRESHOLD;
-    private volatile boolean broadcastCacheEnabled = true;
+    private volatile boolean broadcastCacheEnabled = false;
     private volatile int broadcastCacheMaxEntries = DEFAULT_BROADCAST_CACHE_MAX_ENTRIES;
     private volatile int broadcastCacheMaxBytes = DEFAULT_BROADCAST_CACHE_MAX_BYTES;
     private volatile int queueSoftLimit = 16384;
@@ -92,11 +111,15 @@ public final class NetOptFabricConfig {
     private volatile boolean standaloneRequired = false;
     private volatile int standaloneHandshakeTimeoutMs = 3000;
     private volatile boolean allowBatchOnlyFallback = false;
+    private volatile boolean largeSplitEnabled = true;
+    private volatile boolean cdcCacheEnabled = true;
     private volatile boolean cacheEnabled = true;
-    private volatile int cacheMaxSlots = NetOptConstants.DEFAULT_CACHE_MAX_SLOTS;
+    private volatile int cacheMaxSlots = NetOptConstants.DEFAULT_CDC_CACHE_MAX_SLOTS;
     private volatile int cacheMaxBytes = NetOptConstants.DEFAULT_CACHE_MAX_BYTES;
     private volatile NetOptCodecConfig codecConfig = NetOptCodecConfig.defaultS2c(
-            true, true, NetOptCodecConfig.SessionCacheConfig.DEFAULT);
+                    true, true, NetOptCodecConfig.SessionCacheConfig.DEFAULT_CDC)
+            .withLargePacket(NetOptCodecConfig.LargePacketConfig.DEFAULT)
+            .withAdaptiveFlush(NetOptCodecConfig.AdaptiveFlushConfig.DEFAULT);
 
     private final Path configPath;
 
@@ -123,7 +146,7 @@ public final class NetOptFabricConfig {
                 1,
                 4096
         );
-        this.broadcastCacheEnabled = toml.getBoolean("server.broadcast-cache-enabled", true);
+        this.broadcastCacheEnabled = toml.getBoolean("server.broadcast-cache-enabled", false);
         this.broadcastCacheMaxEntries = clamp(
                 toml.getInt("server.broadcast-cache-max-entries", DEFAULT_BROADCAST_CACHE_MAX_ENTRIES),
                 16,
@@ -164,13 +187,97 @@ public final class NetOptFabricConfig {
         int maxBatchBytes = clamp(toml.getInt("compression.max-batch-bytes", NetOptConstants.DEFAULT_MAX_BATCH_BYTES), 1024, 1024 * 1024);
         int flushThreshold = clamp(toml.getInt("compression.flush-threshold-bytes", NetOptConstants.DEFAULT_FLUSH_THRESHOLD_BYTES), 1024, maxBatchBytes);
         int flushIntervalMs = clamp(toml.getInt("compression.flush-interval-ms", NetOptConstants.DEFAULT_FLUSH_INTERVAL_MS), 0, 100);
+        boolean adaptiveFlushEnabled = toml.getBoolean("compression.adaptive-flush", true);
+        int adaptiveMinMs = clamp(
+                toml.getInt("compression.adaptive-flush-min-ms", NetOptConstants.DEFAULT_MIN_FLUSH_INTERVAL_MS),
+                1,
+                100
+        );
+        int adaptiveMaxMs = clamp(
+                toml.getInt("compression.adaptive-flush-max-ms", NetOptConstants.DEFAULT_FLUSH_INTERVAL_MS),
+                adaptiveMinMs,
+                100
+        );
+        int adaptiveLowPps = clamp(
+                toml.getInt("compression.adaptive-flush-low-pps", NetOptConstants.DEFAULT_ADAPTIVE_LOW_DENSITY_PPS),
+                0,
+                100_000
+        );
+        int adaptiveHighPps = clamp(
+                toml.getInt("compression.adaptive-flush-high-pps", NetOptConstants.DEFAULT_ADAPTIVE_HIGH_DENSITY_PPS),
+                adaptiveLowPps,
+                100_000
+        );
+        int adaptiveIdleGapMs = clamp(
+                toml.getInt("compression.adaptive-flush-idle-gap-ms", NetOptConstants.DEFAULT_ADAPTIVE_IDLE_GAP_MS),
+                0,
+                1000
+        );
+        if (!adaptiveFlushEnabled && flushIntervalMs <= 0) {
+            flushIntervalMs = 1;
+        }
+        NetOptCodecConfig.AdaptiveFlushConfig adaptiveFlush = adaptiveFlushEnabled
+                ? new NetOptCodecConfig.AdaptiveFlushConfig(
+                        true, adaptiveMinMs, adaptiveMaxMs, adaptiveLowPps, adaptiveHighPps, adaptiveIdleGapMs)
+                : NetOptCodecConfig.AdaptiveFlushConfig.DISABLED;
+
+        boolean largeEnabled = toml.getBoolean("large-packet.enabled", true);
+        int largeThresholdBytes = clamp(
+                toml.getInt("large-packet.threshold-bytes", NetOptConstants.DEFAULT_LARGE_PACKET_THRESHOLD_BYTES),
+                256,
+                NetOptConstants.DEFAULT_MAX_FRAME_BYTES
+        );
+        int largeWindowLog = clamp(
+                toml.getInt("large-packet.window-log", NetOptConstants.DEFAULT_LARGE_WINDOW_LOG),
+                NetOptConstants.MIN_WINDOW_LOG,
+                NetOptConstants.MAX_WINDOW_LOG
+        );
+        int largeLevel = clamp(
+                toml.getInt("large-packet.level", NetOptConstants.DEFAULT_LARGE_COMPRESSION_LEVEL),
+                NetOptConstants.MIN_LARGE_COMPRESSION_LEVEL,
+                NetOptConstants.MAX_LARGE_COMPRESSION_LEVEL
+        );
+        boolean cdcEnabled = toml.getBoolean("large-packet.cdc-enabled", true);
+        int cdcMinChunk = clamp(
+                toml.getInt("large-packet.cdc-min-chunk-bytes", NetOptConstants.DEFAULT_CDC_MIN_CHUNK_BYTES),
+                64,
+                NetOptConstants.DEFAULT_MAX_FRAME_BYTES
+        );
+        int cdcAvgChunk = clamp(
+                toml.getInt("large-packet.cdc-avg-chunk-bytes", NetOptConstants.DEFAULT_CDC_AVG_CHUNK_BYTES),
+                cdcMinChunk,
+                NetOptConstants.DEFAULT_MAX_FRAME_BYTES
+        );
+        int cdcMaxChunk = clamp(
+                toml.getInt("large-packet.cdc-max-chunk-bytes", NetOptConstants.DEFAULT_CDC_MAX_CHUNK_BYTES),
+                cdcAvgChunk,
+                NetOptConstants.DEFAULT_MAX_FRAME_BYTES
+        );
+        this.largeSplitEnabled = largeEnabled;
+        this.cdcCacheEnabled = largeEnabled && cdcEnabled;
+        NetOptCodecConfig.LargePacketConfig largePacket = largeEnabled
+                ? new NetOptCodecConfig.LargePacketConfig(
+                        true,
+                        largeThresholdBytes,
+                        largeWindowLog,
+                        largeLevel,
+                        cdcEnabled,
+                        cdcMinChunk,
+                        cdcAvgChunk,
+                        cdcMaxChunk
+                )
+                : NetOptCodecConfig.LargePacketConfig.DISABLED;
 
         this.cacheEnabled = toml.getBoolean("cache.enabled", true);
-        this.cacheMaxSlots = clamp(toml.getInt("cache.max-slots", NetOptConstants.DEFAULT_CACHE_MAX_SLOTS), 1, NetOptConstants.MAX_CACHE_SLOTS);
+        this.cacheMaxSlots = clamp(
+                toml.getInt("cache.max-slots", NetOptConstants.DEFAULT_CDC_CACHE_MAX_SLOTS),
+                1,
+                NetOptConstants.MAX_CACHE_SLOTS
+        );
         int cacheMaxMb = clamp(toml.getInt("cache.max-cache-mb", NetOptConstants.DEFAULT_CACHE_MAX_BYTES / (1024 * 1024)), 1, 256);
         this.cacheMaxBytes = cacheMaxMb * 1024 * 1024;
         int cacheMinEntry = clamp(
-                toml.getInt("cache.min-entry-bytes", NetOptConstants.DEFAULT_CACHE_MIN_ENTRY_BYTES),
+                toml.getInt("cache.min-entry-bytes", NetOptConstants.DEFAULT_CDC_CACHE_MIN_ENTRY_BYTES),
                 64,
                 Math.min(this.cacheMaxBytes, NetOptConstants.DEFAULT_MAX_FRAME_BYTES)
         );
@@ -198,7 +305,10 @@ public final class NetOptFabricConfig {
                 NetOptConstants.DEFAULT_MAX_FRAME_BYTES,
                 NetOptConstants.DEFAULT_MAX_DECOMPRESSED_BYTES,
                 false,
-                sessionCache
+                sessionCache,
+                largePacket,
+                adaptiveFlush,
+                false
         );
     }
 
@@ -272,6 +382,14 @@ public final class NetOptFabricConfig {
 
     public int standaloneHandshakeTimeoutMs() {
         return standaloneHandshakeTimeoutMs;
+    }
+
+    public boolean largeSplitEnabled() {
+        return largeSplitEnabled;
+    }
+
+    public boolean cdcCacheEnabled() {
+        return cdcCacheEnabled;
     }
 
     public boolean cacheEnabled() {

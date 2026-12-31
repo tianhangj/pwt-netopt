@@ -13,6 +13,19 @@ base {
     archivesName.set("pwt-netopt-fabric")
 }
 
+sourceSets.test { java.srcDir(rootProject.file("tools/replay/common")) }
+
+tasks.register<JavaExec>("generateReplay") {
+    group = "verification"
+    description = "Build offline transport traces from an aggregate profile and a local 26.1.2 Overworld"
+    classpath = sourceSets.test.get().runtimeClasspath
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
+    mainClass.set("pwt.netopt.replay.GenerateReplay")
+    workingDir = rootDir
+    maxHeapSize = "3g"
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}
+
 java {
     toolchain {
         languageVersion.set(JavaLanguageVersion.of(25))

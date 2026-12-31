@@ -82,6 +82,7 @@ public class NetOptSingleFrameEncoder extends ChannelDuplexHandler {
             }
 
             ByteBuf outFrame = null;
+            boolean stateful = shouldCompress || useReset;
             try {
                 int frameLen = 1 + payloadToWrite.readableBytes();
                 int varIntLen = VarIntCodec.encodedSize(frameLen);
@@ -96,13 +97,25 @@ public class NetOptSingleFrameEncoder extends ChannelDuplexHandler {
                 } else {
                     observer.onS2cFrame(rawBytes, wireBytes, 1, 1);
                 }
-                ctx.write(outFrame, promise);
+                if (ownsPayload) {
+                    ReferenceCountUtil.release(payloadToWrite);
+                    payloadToWrite = null;
+                    ownsPayload = false;
+                }
+                ChannelPromise writePromise = guardStatefulWrite(ctx, promise, stateful);
+                ByteBuf frameToSend = outFrame;
                 outFrame = null;
+                ctx.write(frameToSend, writePromise);
+            } catch (Throwable t) {
+                if (stateful && ctx.channel().isOpen()) {
+                    ctx.close();
+                }
+                throw t;
             } finally {
                 if (outFrame != null) {
                     outFrame.release();
                 }
-                if (ownsPayload) {
+                if (ownsPayload && payloadToWrite != null) {
                     ReferenceCountUtil.release(payloadToWrite);
                 }
             }
@@ -120,7 +133,33 @@ public class NetOptSingleFrameEncoder extends ChannelDuplexHandler {
         ByteBuf out = ctx.alloc().directBuffer(2);
         VarIntCodec.write(out, 1);
         out.writeByte(NetOptConstants.FLAG_RESET_DICT);
-        ctx.writeAndFlush(out, promise);
+        ctx.writeAndFlush(out, guardStatefulWrite(ctx, promise, true));
+    }
+
+    private static ChannelPromise guardStatefulWrite(
+            ChannelHandlerContext ctx,
+            ChannelPromise promise,
+            boolean statefulMutation
+    ) {
+        if (!statefulMutation) {
+            return promise;
+        }
+        ChannelPromise guarded = ctx.newPromise();
+        guarded.addListener(future -> {
+            if (future.isSuccess()) {
+                if (!promise.isVoid()) {
+                    promise.trySuccess();
+                }
+            } else {
+                if (ctx.channel().isOpen()) {
+                    ctx.close();
+                }
+                if (!promise.isVoid()) {
+                    promise.tryFailure(future.cause());
+                }
+            }
+        });
+        return guarded;
     }
 
     @Override

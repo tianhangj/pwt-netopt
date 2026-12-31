@@ -1,0 +1,8 @@
+# 减少密集场景的合帧等待。将对应键合并到 Velocity 已有配置，其他参数保留 v3 默认值。
+[compression]
+adaptive-flush = true
+adaptive-flush-min-ms = 1
+adaptive-flush-max-ms = 4
+adaptive-flush-low-pps = 60
+adaptive-flush-high-pps = 400
+adaptive-flush-idle-gap-ms = 120

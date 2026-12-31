@@ -3,6 +3,7 @@ package pwt.netopt.core.cache;
 import io.netty.buffer.ByteBuf;
 import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.protocol.NetOptConstants;
+import pwt.netopt.core.protocol.VarIntCodec;
 
 import java.util.Arrays;
 import java.util.Iterator;
@@ -70,16 +71,74 @@ public final class SessionCacheSender {
     }
 
     /**
+     * 若包长满足缓存区间，计算内容哈希键；否则返回 {@code null}（表示走 PLAIN 明文）。
+     * 不会修改 {@code packet} 的读写索引、引用计数或任何缓存状态。
+     */
+    public PacketHash128.CacheKey hashIfEligible(ByteBuf packet) {
+        int rawLen = packet.readableBytes();
+        if (rawLen < minEntryBytes || rawLen > maxEntryBytes) {
+            return null;
+        }
+        return PacketHash128.hash(packet);
+    }
+
+    /**
+     * 纯只读预测某包进入带 CacheTag 批帧所需的编码字节数（含 VarInt 单元长度头与预期 EVICT 单元）。
+     * <p>
+     * 严禁修改 LRU 访问顺序、槽位表或字节账本，供编码器在可能触发同步回调重入的
+     * {@code flushBatch()} 之前判断是否需要先排空旧批次。
+     */
+    public int predictTaggedBatchBytes(PacketHash128.CacheKey key, int rawLen) {
+        if (key == null || rawLen < minEntryBytes || rawLen > maxEntryBytes) {
+            int unitLen = 1 + rawLen;
+            return VarIntCodec.encodedSize(unitLen) + unitLen;
+        }
+        // LinkedHashMap.containsKey 仅做只读节点查找，不触发 afterNodeAccess，不改变 LRU 顺序
+        if (lru.containsKey(key)) {
+            int maxSlotLen = VarIntCodec.encodedSize(Math.max(0, maxSlots - 1));
+            int unitLen = 1 + maxSlotLen;
+            return VarIntCodec.encodedSize(unitLen) + unitLen;
+        }
+        if (lru.size() < maxSlots && (long) usedBytes + rawLen <= maxCacheBytes) {
+            int slotId = freeTop > 0 ? freeStack[freeTop - 1] : nextFreshSlot;
+            int storeUnitLen = 1 + VarIntCodec.encodedSize(slotId) + rawLen;
+            return VarIntCodec.encodedSize(storeUnitLen) + storeUnitLen;
+        }
+        Iterator<Map.Entry<PacketHash128.CacheKey, Integer>> it = lru.entrySet().iterator();
+        if (!it.hasNext()) {
+            int unitLen = 1 + rawLen;
+            return VarIntCodec.encodedSize(unitLen) + unitLen;
+        }
+        int targetSlot = it.next().getValue();
+        int simUsed = usedBytes - slotSizes[targetSlot];
+        int total = 0;
+        while ((long) simUsed + rawLen > maxCacheBytes && it.hasNext()) {
+            int evictedSlot = it.next().getValue();
+            simUsed -= slotSizes[evictedSlot];
+            int evUnitLen = 1 + VarIntCodec.encodedSize(evictedSlot);
+            total += VarIntCodec.encodedSize(evUnitLen) + evUnitLen;
+        }
+        int storeUnitLen = 1 + VarIntCodec.encodedSize(targetSlot) + rawLen;
+        total += VarIntCodec.encodedSize(storeUnitLen) + storeUnitLen;
+        return total;
+    }
+
+    /**
      * 对单个 S2C 原始包执行内容寻址查询或 LRU 槽位分配。
      * 不会修改 {@code packet} 的读写索引与引用计数。
      */
     public LookupResult lookupOrAllocate(ByteBuf packet) {
-        int rawLen = packet.readableBytes();
-        if (rawLen < minEntryBytes || rawLen > maxEntryBytes) {
+        return lookupOrAllocate(hashIfEligible(packet), packet.readableBytes());
+    }
+
+    /**
+     * 基于预先计算好的 {@link PacketHash128.CacheKey} 执行内容寻址查询或 LRU 槽位分配，避免重复哈希。
+     */
+    public LookupResult lookupOrAllocate(PacketHash128.CacheKey key, int rawLen) {
+        if (key == null || rawLen < minEntryBytes || rawLen > maxEntryBytes) {
             return PLAIN_RESULT;
         }
 
-        PacketHash128.CacheKey key = PacketHash128.hash(packet);
         Integer existing = lru.get(key);
         if (existing != null) {
             return new LookupResult(NetOptConstants.CACHE_TAG_REF, existing, EMPTY_INT_ARRAY);

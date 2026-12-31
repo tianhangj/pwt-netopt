@@ -18,6 +18,8 @@ import pwt.netopt.core.protocol.NetOptSignal;
 import pwt.netopt.fabric.config.NetOptFabricConfig;
 import pwt.netopt.fabric.network.ConnectionDuck;
 
+import java.nio.channels.ClosedChannelException;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -51,6 +53,9 @@ public final class AsyncSendQueue {
     private final AtomicLong lastPreEncodeErrMs = new AtomicLong(0);
     private volatile boolean draining;
     private volatile boolean closed;
+    // 仅由所属 Channel 的 EventLoop 线程修改，跨多轮 drain 保持 Bundle 原子边界
+    private volatile boolean inBundle;
+    private boolean hasUnflushedBundleWrites;
 
     public AsyncSendQueue(Connection connection, ConnectionDuck duck, NetOptFabricConfig config) {
         this.connection = connection;
@@ -69,8 +74,8 @@ public final class AsyncSendQueue {
             return false;
         }
 
-        // 若已在 EventLoop 线程、当前未处于 Drain 回调重入、且队列为空，直接同步发送避免多余入队
-        if (channel.eventLoop().inEventLoop() && !draining && queue.isEmpty()) {
+        // 若已在 EventLoop 线程、当前未处于 Drain 回调重入、不在 Bundle 中途且队列为空，直接同步发送避免多余入队
+        if (channel.eventLoop().inEventLoop() && !draining && !inBundle && queue.isEmpty()) {
             duck.netopt$directDoSendPacket(packet, listener, flushRequested);
             return true;
         }
@@ -91,12 +96,18 @@ public final class AsyncSendQueue {
                 closed = true;
                 LOGGER.warn("[pwt-netopt] 连接 {} 异步发包队列达到硬上限 (depth={}, queuedBytes={}, nettyPending={})，主动断开以保护服务端内存。",
                         channel.remoteAddress(), depth, queuedBytes, nettyPendingBytes);
-                channel.eventLoop().execute(() ->
-                        connection.disconnect(Component.literal("Network send queue overflow (slow connection)")));
+                if (listener != null) {
+                    notifyFailureOnEventLoop(channel, listener,
+                            new CancellationException("Network send queue overflow (slow connection)"));
+                }
+                channel.eventLoop().execute(() -> {
+                    discardRemaining();
+                    connection.disconnect(Component.literal("Network send queue overflow (slow connection)"));
+                });
                 return true;
             }
 
-            // 慢连接软上限背压保护：结合待编码字节与 Netty 可写状态，仅丢弃该慢连接的可恢复低优包
+            // 慢连接软上限背压保护：结合待编码字节与 Netty 可写状态，仅丢弃该慢连接的可恢复低优装饰性包
             if (PacketClassifier.isLowPriorityDroppable(packet)) {
                 long dropped = droppedPackets.incrementAndGet();
                 long now = System.currentTimeMillis();
@@ -104,6 +115,10 @@ public final class AsyncSendQueue {
                 if (now - prev > 5000L && lastWarnMs.compareAndSet(prev, now)) {
                     LOGGER.warn("[pwt-netopt] 连接 {} 触发慢连接背压 (depth={}, queuedBytes={}, nettyPending={}, writable={}, totalDropped={})",
                             channel.remoteAddress(), depth, queuedBytes, nettyPendingBytes, writable, dropped);
+                }
+                if (listener != null) {
+                    notifyFailureOnEventLoop(channel, listener,
+                            new CancellationException("Low-priority packet dropped due to slow-connection backpressure"));
                 }
                 return true;
             }
@@ -132,12 +147,7 @@ public final class AsyncSendQueue {
             }
             if (listener != null) {
                 Throwable cause = err != null ? err : new IllegalStateException("Main-thread pre-encode failed for " + packet.getClass().getName());
-                channel.eventLoop().execute(() -> {
-                    try {
-                        listener.operationComplete(channel.newFailedFuture(cause));
-                    } catch (Exception ignored) {
-                    }
-                });
+                notifyFailureOnEventLoop(channel, listener, cause);
             }
             return true;
         }
@@ -159,7 +169,7 @@ public final class AsyncSendQueue {
         if (closed || channel == null || !channel.isActive()) {
             return;
         }
-        if (queue.isEmpty() && !draining) {
+        if (queue.isEmpty() && !draining && !inBundle) {
             return;
         }
         if (channel.eventLoop().inEventLoop()) {
@@ -209,8 +219,7 @@ public final class AsyncSendQueue {
      */
     private void drainAndFlush(boolean fullDrainForProtocolSwitch) {
         Channel channel = duck.netopt$getChannel();
-        boolean inBundle = false;
-        boolean needFlush = false;
+        boolean needFlush = hasUnflushedBundleWrites;
         boolean pausedByBackpressure = false;
         int drainedPackets = 0;
         long drainedBytes = 0;
@@ -269,6 +278,7 @@ public final class AsyncSendQueue {
                     }
                     channel.flush();
                     needFlush = false;
+                    hasUnflushedBundleWrites = false;
                     // 若刚写出终止包，encoderCtx 可能已被 ProtocolSwapHandler 替换为 outbound_config
                     encoderCtx = channel.pipeline().context(HandlerNames.ENCODER);
                 }
@@ -285,11 +295,18 @@ public final class AsyncSendQueue {
                 }
             }
 
+            if (fullDrainForProtocolSwitch) {
+                inBundle = false;
+            }
+
             if (needFlush && !inBundle) {
                 if (netoptActive) {
                     channel.write(NetOptSignal.FLUSH_NOW);
                 }
                 channel.flush();
+                hasUnflushedBundleWrites = false;
+            } else if (needFlush && inBundle) {
+                hasUnflushedBundleWrites = true;
             }
         } finally {
             draining = false;
@@ -351,10 +368,15 @@ public final class AsyncSendQueue {
 
     public void close() {
         closed = true;
+        inBundle = false;
+        hasUnflushedBundleWrites = false;
         discardRemaining();
     }
 
     private void discardRemaining() {
+        inBundle = false;
+        hasUnflushedBundleWrites = false;
+        Channel channel = duck.netopt$getChannel();
         QueuedEntry entry;
         while ((entry = queue.poll()) != null) {
             queuedCount.decrementAndGet();
@@ -362,7 +384,35 @@ public final class AsyncSendQueue {
             if (entry.preEncoded != null) {
                 entry.preEncoded.release();
             }
+            if (entry.listener != null && channel != null) {
+                notifyFailureOnEventLoop(channel, entry.listener, new ClosedChannelException());
+            }
         }
+    }
+
+    private static void notifyFailureOnEventLoop(Channel channel, ChannelFutureListener listener, Throwable cause) {
+        if (listener == null || channel == null) {
+            return;
+        }
+        Runnable task = () -> {
+            try {
+                listener.operationComplete(channel.newFailedFuture(cause));
+            } catch (Exception ignored) {
+            }
+        };
+        if (channel.eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            try {
+                channel.eventLoop().execute(task);
+            } catch (Throwable ignored) {
+                task.run();
+            }
+        }
+    }
+
+    public boolean isInBundle() {
+        return inBundle;
     }
 
     public int queuedDepth() {

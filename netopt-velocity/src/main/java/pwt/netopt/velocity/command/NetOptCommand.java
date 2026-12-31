@@ -8,6 +8,7 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.codec.ZstdNativeAvailability;
+import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.velocity.config.VelocityPluginConfig;
 import pwt.netopt.velocity.pipeline.NetOptSession;
 import pwt.netopt.velocity.stats.RollingTrafficWindow;
@@ -160,29 +161,52 @@ public final class NetOptCommand implements SimpleCommand {
                     case "revoke" -> handleRevoke(src, args);
                     case "reload" -> {
                         config.load();
-                        NetOptCodecConfig.SessionCacheConfig sc = config.codecConfig().sessionCache();
+                        NetOptCodecConfig codec = config.codecConfig();
+                        NetOptCodecConfig.SessionCacheConfig sc = codec.sessionCache();
+                        NetOptCodecConfig.LargePacketConfig lc = codec.largePacket();
+                        NetOptCodecConfig.AdaptiveFlushConfig af = codec.adaptiveFlush();
+                        String zstdDetail = lc.enabled()
+                                ? String.format("小包 l%d / 大包 w%d l%d%s",
+                                        codec.compressionLevel(),
+                                        lc.windowLog(),
+                                        lc.compressionLevel(),
+                                        lc.cdcEnabled() ? " + CDC" : "")
+                                : String.format("小包 w%d l%d (大包分流禁用)", codec.windowLog(), codec.compressionLevel());
+                        String flushDetail = af.enabled()
+                                ? String.format("动态合帧 %d-%dms", af.minIntervalMs(), af.maxIntervalMs())
+                                : String.format("固定合帧 %dms", codec.flushIntervalMs());
                         src.sendMessage(Component.text("[pwt-netopt] 配置已重新加载 (policy=" + config.policy()
-                                + ", windowLog=" + config.codecConfig().windowLog()
-                                + ", level=" + config.codecConfig().compressionLevel()
-                                + ", sessionCache=" + sc.enabled()
-                                + (sc.enabled() ? "(" + sc.maxSlots() + "槽/" + (sc.maxCacheBytes() / (1024 * 1024)) + "MB)" : "")
+                                + ", " + zstdDetail
+                                + ", " + flushDetail
+                                + ", 缓存=" + (sc.enabled()
+                                        ? sc.maxSlots() + "槽/" + (sc.maxCacheBytes() / (1024 * 1024)) + "MB"
+                                        : "禁用")
                                 + ")。", NamedTextColor.GREEN));
                     }
                     case "flush" -> {
-                        aggregator.flushToDatabase();
-                        src.sendMessage(Component.text("[pwt-netopt] 内存统计已立即刷盘到 SQLite。", NamedTextColor.GREEN));
+                        TrafficAggregator.FlushResult res = aggregator.flushToDatabase();
+                        if (res.success()) {
+                            src.sendMessage(Component.text(
+                                    "[pwt-netopt] 内存统计已立即刷盘到 SQLite（提交 " + res.flushedRows() + " 条）。",
+                                    NamedTextColor.GREEN));
+                        } else {
+                            src.sendMessage(Component.text(
+                                    "[pwt-netopt] 刷盘到 SQLite 失败: " + res.errorMessage()
+                                            + "（已保留 " + res.pendingRows() + " 条待重传，下次刷盘将自动重试）。",
+                                    NamedTextColor.RED));
+                        }
                     }
                     case "stats" -> {
                         String server = args.length >= 2 ? args[1] : "all";
                         int hours = args.length >= 3 ? parseHours(args[2], 24) : 24;
-                        aggregator.flushToDatabase();
+                        warnIfFlushFailed(src, aggregator.flushToDatabase());
                         List<SqliteTrafficStorage.ModeSummaryRow> rows = storage.queryModeComparison(server, sinceHour(hours));
                         renderComparison(src, "NETOPT vs VANILLA 对比 [" + server + "] (最近 " + hours + " 小时)", rows);
                     }
                     case "top" -> {
                         String server = args.length >= 2 ? args[1] : "all";
                         int hours = args.length >= 3 ? parseHours(args[2], 24) : 24;
-                        aggregator.flushToDatabase();
+                        warnIfFlushFailed(src, aggregator.flushToDatabase());
                         List<SqliteTrafficStorage.ModeSummaryRow> rows = storage.queryTopPlayers(server, sinceHour(hours), 10);
                         renderComparison(src, "Top 10 耗流玩家 [" + server + "] (最近 " + hours + " 小时)", rows);
                     }
@@ -192,13 +216,13 @@ public final class NetOptCommand implements SimpleCommand {
                             return;
                         }
                         int hours = args.length >= 3 ? parseHours(args[2], 24) : 24;
-                        aggregator.flushToDatabase();
+                        warnIfFlushFailed(src, aggregator.flushToDatabase());
                         List<SqliteTrafficStorage.ModeSummaryRow> rows = storage.queryPlayerStats(args[1], sinceHour(hours));
                         renderComparison(src, "玩家 " + args[1] + " 流量统计 (最近 " + hours + " 小时)", rows);
                     }
                     case "export" -> {
                         int hours = args.length >= 2 ? parseHours(args[1], 24) : 24;
-                        aggregator.flushToDatabase();
+                        warnIfFlushFailed(src, aggregator.flushToDatabase());
                         Path csv = storage.exportCsv(exportDir, sinceHour(hours));
                         src.sendMessage(Component.text("[pwt-netopt] 已导出 CSV: " + csv.toAbsolutePath(), NamedTextColor.GREEN));
                     }
@@ -293,13 +317,21 @@ public final class NetOptCommand implements SimpleCommand {
             String cacheDetail = sc.enabled()
                     ? String.format(" | 缓存=%d槽/%dMB", sc.maxSlots(), sc.maxCacheBytes() / (1024 * 1024))
                     : "";
-            String codecDetail = (s.state() == NetOptSession.State.ACTIVE && snap != null)
-                    ? String.format(" | 窗口=%d(%s) | 等级=%d%s",
-                            snap.announcedWindowLog(),
-                            formatBytes(1L << snap.announcedWindowLog()),
-                            snap.codecConfig().compressionLevel(),
-                            cacheDetail)
-                    : "";
+            String codecDetail = "";
+            if (s.state() == NetOptSession.State.ACTIVE && snap != null) {
+                NetOptCodecConfig.LargePacketConfig lc = snap.codecConfig().largePacket();
+                boolean hasLarge = (s.acceptedCaps() & NetOptConstants.CAP_LARGE_SPLIT) != 0 && lc.enabled();
+                boolean hasCdc = (s.acceptedCaps() & NetOptConstants.CAP_CDC_CACHE) != 0 && hasLarge && sc.enabled() && lc.cdcEnabled();
+                String largeDetail = hasLarge
+                        ? String.format(" / 大包 w%d l%d%s", snap.announcedLargeWindowLog(), lc.compressionLevel(), hasCdc ? " CDC" : "")
+                        : "";
+                codecDetail = String.format(" | 小包 w%d(%s) l%d%s%s",
+                        snap.announcedWindowLog(),
+                        formatBytes(1L << snap.announcedWindowLog()),
+                        snap.codecConfig().compressionLevel(),
+                        largeDetail,
+                        cacheDetail);
+            }
             src.sendMessage(Component.text(String.format(
                     "协议=%s | 状态=%s | 子服=%s | caps=0x%02X%s",
                     s.protocolMode(), s.state(), s.currentServerName(), s.acceptedCaps(), codecDetail
@@ -313,20 +345,42 @@ public final class NetOptCommand implements SimpleCommand {
         long vanillaCount = sessions.values().stream().filter(s -> s.state() == NetOptSession.State.VANILLA_FALLBACK).count();
         NetOptCodecConfig codec = config.codecConfig();
         NetOptCodecConfig.SessionCacheConfig sc = codec.sessionCache();
+        NetOptCodecConfig.LargePacketConfig lc = codec.largePacket();
+        NetOptCodecConfig.AdaptiveFlushConfig af = codec.adaptiveFlush();
         String cacheInfo = sc.enabled()
                 ? String.format("启用(%d槽/%dMB)", sc.maxSlots(), sc.maxCacheBytes() / (1024 * 1024))
                 : "禁用";
+        String zstdDetail = lc.enabled()
+                ? String.format("小包 l%d / 大包 w%d l%d | CDC=%s",
+                        codec.compressionLevel(),
+                        lc.windowLog(),
+                        lc.compressionLevel(),
+                        lc.cdcEnabled() && sc.enabled() ? "启用" : "禁用")
+                : String.format("小包 w%d(%s) l%d | 大包分流=禁用",
+                        codec.windowLog(),
+                        formatBytes(1L << codec.windowLog()),
+                        codec.compressionLevel());
+        String flushInfo = af.enabled()
+                ? String.format("动态合帧 %d-%dms", af.minIntervalMs(), af.maxIntervalMs())
+                : String.format("固定合帧 %dms", codec.flushIntervalMs());
         src.sendMessage(Component.text("=== 服务器整体 NetOpt 状态 ===", NamedTextColor.GOLD));
         src.sendMessage(Component.text(String.format(
-                "策略=%s | Zstd=%s | 窗口=%d(%s) | 等级=%d | 缓存=%s | 在线=%d (NETOPT=%d, VANILLA=%d)",
+                "策略=%s | Zstd=%s (%s) | %s | 缓存=%s | 在线=%d (NETOPT=%d, VANILLA=%d)",
                 config.policy(),
                 ZstdNativeAvailability.isAvailable() && codec.zstdEnabled() ? "启用" : "禁用",
-                codec.windowLog(),
-                formatBytes(1L << codec.windowLog()),
-                codec.compressionLevel(),
+                zstdDetail,
+                flushInfo,
                 cacheInfo,
                 sessions.size(), netoptCount, vanillaCount
         ), NamedTextColor.AQUA));
+        int pendingRows = aggregator.pendingFlushRowCount();
+        long failedFlushes = aggregator.failedFlushCount();
+        if (pendingRows > 0 || failedFlushes > 0) {
+            src.sendMessage(Component.text(String.format(
+                    "⚠ SQLite 刷盘告警: 历史失败 %,d 次 | 当前待重传 %,d 条（将在下次刷盘自动重试）",
+                    failedFlushes, pendingRows
+            ), NamedTextColor.YELLOW));
+        }
         renderLiveWindows(src, aggregator.serverLiveSummary());
     }
 
@@ -348,15 +402,29 @@ public final class NetOptCommand implements SimpleCommand {
                 ? String.format(", 均 %.1f 包/帧", snap.avgPacketsPerFrame())
                 : "";
         String compInfo = snap.totalRaw() > 0
-                ? String.format("压缩率 %.1f%% (省 %.1f%%)", snap.compressionRatioPct(), snap.savePct())
+                ? String.format("压缩率 %.1f%% (较未压缩原包省 %.1f%%)", snap.compressionRatioPct(), snap.savePct())
                 : "压缩率 N/A";
 
-        String cacheInfo = snap.s2cCacheHits() > 0
-                ? String.format(" | 缓存命中 %,d次/%s (%.1f%%)",
+        String cacheInfo = "";
+        if (snap.s2cCacheCandidates() > 0 || snap.s2cCacheHits() > 0 || snap.s2cCacheEvictions() > 0) {
+            String evictInfo = snap.s2cCacheEvictions() > 0
+                    ? String.format(", 驱逐 %,d", snap.s2cCacheEvictions())
+                    : "";
+            if (snap.s2cCacheCandidateBytes() > 0) {
+                cacheInfo = String.format(" | 缓存命中 %,d次/%s (候选命中率 %.1f%%, 占原包 %.1f%%%s)",
                         snap.s2cCacheHits(),
                         formatBytes(snap.s2cCacheHitBytes()),
-                        snap.s2cCacheHitRatePct())
-                : "";
+                        snap.s2cCandidateHitRatePct(),
+                        snap.s2cCacheHitRatePct(),
+                        evictInfo);
+            } else {
+                cacheInfo = String.format(" | 缓存命中 %,d次/%s (占原包 %.1f%%%s)",
+                        snap.s2cCacheHits(),
+                        formatBytes(snap.s2cCacheHitBytes()),
+                        snap.s2cCacheHitRatePct(),
+                        evictInfo);
+            }
+        }
 
         String line1 = String.format(
                 "• [%s] 流量 %s (原 %s, 下行 %s / 上行 %s) | 包数 %,d (下行 %,d / 上行 %,d%s)",
@@ -397,19 +465,41 @@ public final class NetOptCommand implements SimpleCommand {
             } else if ("VANILLA".equals(r.protocolMode()) && "VANILLA".equals(r.label())) {
                 vanillaRow = r;
             }
-            String rateStr = r.activeSec() > 0
-                    ? String.format(" | 人均 %.2f KB/s", (r.s2cWire() / 1024.0) / r.activeSec())
-                    : "";
+            String rateStr;
+            if (r.rateReliable()) {
+                rateStr = String.format(" | 人均 %.2f KB/s", (r.s2cWire() / 1024.0) / r.activeSec());
+            } else if (r.unattributedActiveSec() > 0) {
+                rateStr = " | 速率已隐藏(含历史混合时长)";
+            } else {
+                rateStr = "";
+            }
             String frameStr = r.s2cFrames() > 0
                     ? String.format(" | 均 %.1f 包/帧", r.avgPktsPerFrame())
                     : "";
-            String cacheStr = ("NETOPT".equals(r.protocolMode()) || r.s2cCacheHits() > 0)
-                    ? String.format(" | 缓存命中 %,d次/%s (命中率 %.1f%%)",
+            String cacheStr = "";
+            if ("NETOPT".equals(r.protocolMode())
+                    || r.s2cCacheHits() > 0
+                    || r.s2cCacheCandidates() > 0
+                    || r.s2cCacheEvictions() > 0) {
+                String evictStr = r.s2cCacheEvictions() > 0
+                        ? String.format(", 驱逐 %,d", r.s2cCacheEvictions())
+                        : "";
+                if (r.s2cCacheCandidateBytes() > 0) {
+                    cacheStr = String.format(" | 缓存命中 %,d次/%s (候选命中率 %.1f%%, 占原包 %.1f%%%s)",
                             r.s2cCacheHits(),
                             formatBytes(r.s2cCacheHitBytes()),
-                            r.s2cCacheHitRatePct())
-                    : "";
-            String line = String.format("• %s [%s] | 下行 %s (原包%s, 较原包省%.1f%%) [%d包/%d帧%s]%s%s | 上行 %s [%d包]",
+                            r.s2cCandidateHitRatePct(),
+                            r.s2cCacheHitRatePct(),
+                            evictStr);
+                } else {
+                    cacheStr = String.format(" | 缓存命中 %,d次/%s (占原包 %.1f%%%s)",
+                            r.s2cCacheHits(),
+                            formatBytes(r.s2cCacheHitBytes()),
+                            r.s2cCacheHitRatePct(),
+                            evictStr);
+                }
+            }
+            String line = String.format("• %s [%s] | 下行 %s (原包%s, 较未压缩原包省 %.1f%%) [%d包/%d帧%s]%s%s | 上行 %s [%d包]",
                     r.label(),
                     r.protocolMode(),
                     formatBytes(r.s2cWire()),
@@ -430,9 +520,9 @@ public final class NetOptCommand implements SimpleCommand {
             double vanillaRatio = (double) vanillaRow.s2cWire() / vanillaRow.s2cRaw();
             double relSavePct = (1.0 - netoptRatio / vanillaRatio) * 100.0;
             StringBuilder cmp = new StringBuilder(String.format(
-                    "↳ 相对 VANILLA 基线差值: 压缩后体积比 %.2f%% vs %.2f%% (相对原版再省 %.1f%%)",
-                    netoptRatio * 100.0, vanillaRatio * 100.0, relSavePct));
-            if (netoptRow.activeSec() > 0 && vanillaRow.activeSec() > 0) {
+                    "↳ 相对 VANILLA 省 %.1f%% (压缩后体积比 %.2f%% vs %.2f%%)",
+                    relSavePct, netoptRatio * 100.0, vanillaRatio * 100.0));
+            if (netoptRow.rateReliable() && vanillaRow.rateReliable()) {
                 double netoptKbps = (netoptRow.s2cWire() / 1024.0) / netoptRow.activeSec();
                 double vanillaKbps = (vanillaRow.s2cWire() / 1024.0) / vanillaRow.activeSec();
                 if (vanillaKbps > 0) {
@@ -440,8 +530,19 @@ public final class NetOptCommand implements SimpleCommand {
                     cmp.append(String.format(" | 人均速率 %.2f vs %.2f KB/s (%.1f%%)",
                             netoptKbps, vanillaKbps, kbpsSavePct));
                 }
+            } else if (netoptRow.unattributedActiveSec() > 0 || vanillaRow.unattributedActiveSec() > 0) {
+                cmp.append(" | 人均速率对比已隐藏(含历史混合时长)");
             }
             src.sendMessage(Component.text(cmp.toString(), NamedTextColor.YELLOW));
+        }
+    }
+
+    private static void warnIfFlushFailed(CommandSource src, TrafficAggregator.FlushResult res) {
+        if (!res.success()) {
+            src.sendMessage(Component.text(
+                    "[pwt-netopt] ⚠ 刷盘到 SQLite 失败: " + res.errorMessage()
+                            + "（待重传 " + res.pendingRows() + " 条），下方数据可能落后于实时统计。",
+                    NamedTextColor.YELLOW));
         }
     }
 

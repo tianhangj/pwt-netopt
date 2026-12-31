@@ -12,6 +12,7 @@ import org.slf4j.LoggerFactory;
 import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.codec.ZstdNativeAvailability;
 import pwt.netopt.core.protocol.AckPayload;
+import pwt.netopt.core.protocol.NegotiateParamsPayload;
 import pwt.netopt.core.protocol.NegotiatePayload;
 import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.fabric.NetOptFabricMod;
@@ -54,9 +55,12 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
 
             NetOptFabricConfig cfg = NetOptFabricMod.getConfig();
             boolean cacheEnabled = cfg == null || cfg.cacheEnabled();
-            int clientMaxSlots = cfg != null ? cfg.cacheMaxSlots() : NetOptConstants.DEFAULT_CACHE_MAX_SLOTS;
+            boolean largeSplitEnabled = cfg == null || cfg.largeSplitEnabled();
+            boolean cdcCacheEnabled = cfg == null || cfg.cdcCacheEnabled();
+            int clientMaxSlots = cfg != null ? cfg.cacheMaxSlots() : NetOptConstants.DEFAULT_CDC_CACHE_MAX_SLOTS;
             int clientMaxCacheBytes = cfg != null ? cfg.cacheMaxBytes() : NetOptConstants.DEFAULT_CACHE_MAX_BYTES;
 
+            boolean supportsExt = serverNeg.supportsExtParams();
             byte localCaps = NetOptConstants.CAP_BATCH_FRAME;
             if (zstdOk) {
                 localCaps |= NetOptConstants.CAP_ZSTD_STREAM;
@@ -64,10 +68,29 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
 
             NetOptCodecConfig.SessionCacheConfig negotiatedCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
             if (cacheEnabled && serverNeg.supportsSessionCache()) {
-                negotiatedCache = serverNeg.sessionCache().intersectClientLimits(clientMaxSlots, clientMaxCacheBytes);
-                if (negotiatedCache.enabled()) {
+                if (supportsExt) {
+                    // 扩展参数将由服务端在 params_v2 中确认，此处声明能力并通过 ack_v1 上报客户端上限
                     localCaps |= NetOptConstants.CAP_SESSION_CACHE;
+                } else {
+                    // 兼容旧版 cff4468 服务端（在 negotiate_v1 尾部内联携带参数）
+                    negotiatedCache = serverNeg.sessionCache().intersectClientLimits(clientMaxSlots, clientMaxCacheBytes);
+                    if (negotiatedCache.enabled()) {
+                        localCaps |= NetOptConstants.CAP_SESSION_CACHE;
+                    }
                 }
+            }
+            if (largeSplitEnabled && serverNeg.supportsLargeSplit()) {
+                localCaps |= NetOptConstants.CAP_LARGE_SPLIT;
+            }
+            if (cdcCacheEnabled
+                    && (localCaps & NetOptConstants.CAP_LARGE_SPLIT) != 0
+                    && (localCaps & NetOptConstants.CAP_SESSION_CACHE) != 0
+                    && serverNeg.supportsCdcCache()) {
+                localCaps |= NetOptConstants.CAP_CDC_CACHE;
+            }
+            if (supportsExt
+                    && (localCaps & (NetOptConstants.CAP_SESSION_CACHE | NetOptConstants.CAP_LARGE_SPLIT)) != 0) {
+                localCaps |= NetOptConstants.CAP_EXT_PARAMS;
             }
 
             byte acceptedCaps = (byte) (serverNeg.caps() & localCaps);
@@ -75,8 +98,13 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
                 pending.set(null);
                 return;
             }
+            boolean awaitingParamsV2 = (acceptedCaps & NetOptConstants.CAP_EXT_PARAMS) != 0;
             if ((acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) == 0) {
                 negotiatedCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
+            }
+            if ((acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) == 0
+                    || (acceptedCaps & NetOptConstants.CAP_LARGE_SPLIT) == 0) {
+                acceptedCaps = (byte) (acceptedCaps & ~NetOptConstants.CAP_CDC_CACHE);
             }
 
             Connection conn = extractConnection(context.packetListener());
@@ -89,14 +117,71 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
                     serverNeg.windowLog(),
                     serverNeg.maxBatchBytes(),
                     negotiatedCache,
+                    serverNeg.largeWindowLog(),
+                    awaitingParamsV2,
+                    clientMaxSlots,
+                    clientMaxCacheBytes,
                     ch,
                     conn
             ));
 
-            AckPayload ack = negotiatedCache.enabled()
+            boolean reportCacheLimits = (acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0;
+            AckPayload ack = reportCacheLimits
                     ? new AckPayload(NetOptConstants.PROTOCOL_VERSION, acceptedCaps, clientMaxSlots, clientMaxCacheBytes)
                     : new AckPayload(NetOptConstants.PROTOCOL_VERSION, acceptedCaps);
             context.responseSender().sendPacket(new NetOptPayloads.AckCustomPayload(ack));
+        });
+
+        ClientConfigurationNetworking.registerGlobalReceiver(NetOptPayloads.PARAMS_V2_TYPE, (msg, context) -> {
+            PendingNegotiation current = pending.get();
+            if (current == null || !current.awaitingParamsV2) {
+                return;
+            }
+            NegotiateParamsPayload params = msg.payload();
+            if (params.protocolVersion() != NetOptConstants.PROTOCOL_VERSION) {
+                LOGGER.warn("[pwt-netopt] params_v2 协议版本不兼容 ({}), 保持原版连接。", params.protocolVersion());
+                pending.set(null);
+                return;
+            }
+
+            // 服务端仅允许收敛能力位，严禁扩展客户端未声明支持的能力
+            byte confirmedCaps = (byte) (params.negotiatedCaps() & current.acceptedCaps);
+            if ((confirmedCaps & (NetOptConstants.CAP_ZSTD_STREAM | NetOptConstants.CAP_BATCH_FRAME)) == 0) {
+                pending.set(null);
+                return;
+            }
+
+            NetOptCodecConfig.SessionCacheConfig confirmedCache = NetOptCodecConfig.SessionCacheConfig.DISABLED;
+            if ((confirmedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0 && params.supportsSessionCache()) {
+                NetOptCodecConfig.SessionCacheConfig serverCache = params.sessionCache();
+                if (serverCache.maxSlots() > current.clientMaxSlots
+                        || serverCache.maxCacheBytes() > current.clientMaxCacheBytes) {
+                    LOGGER.warn("[pwt-netopt] params_v2 缓存上限超过客户端声明 (slots={}/{}, bytes={}/{}), 拒绝切换。",
+                            serverCache.maxSlots(), current.clientMaxSlots,
+                            serverCache.maxCacheBytes(), current.clientMaxCacheBytes);
+                    pending.set(null);
+                    return;
+                }
+                confirmedCache = serverCache;
+            } else {
+                confirmedCaps = (byte) (confirmedCaps & ~(NetOptConstants.CAP_SESSION_CACHE | NetOptConstants.CAP_CDC_CACHE));
+            }
+            if ((confirmedCaps & NetOptConstants.CAP_LARGE_SPLIT) == 0) {
+                confirmedCaps = (byte) (confirmedCaps & ~NetOptConstants.CAP_CDC_CACHE);
+            }
+
+            pending.compareAndSet(current, new PendingNegotiation(
+                    confirmedCaps,
+                    current.windowLog,
+                    current.maxBatchBytes,
+                    confirmedCache,
+                    params.largeWindowLog(),
+                    false,
+                    current.clientMaxSlots,
+                    current.clientMaxCacheBytes,
+                    current.channel,
+                    current.connection
+            ));
         });
 
         ClientConfigurationNetworking.registerGlobalReceiver(NetOptPayloads.SWITCH_TYPE, (msg, context) -> {
@@ -104,9 +189,13 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
             if (neg == null || neg.channel == null || !neg.channel.isActive()) {
                 return;
             }
+            if (neg.awaitingParamsV2) {
+                LOGGER.warn("[pwt-netopt] 收到 switch_v1 时未收到预期的 params_v2 确认，放弃切换以保持原版连接。");
+                return;
+            }
             Channel ch = neg.channel;
             NetOptCodecConfig codecConfig = NetOptCodecConfig.fromNegotiatedCaps(
-                    neg.acceptedCaps, neg.windowLog, neg.maxBatchBytes, neg.sessionCache);
+                    neg.acceptedCaps, neg.windowLog, neg.maxBatchBytes, neg.sessionCache, neg.largeWindowLog);
             boolean debug = NetOptFabricMod.getConfig() != null && NetOptFabricMod.getConfig().debugPipeline();
 
             // 严禁提前修改 Pipeline：先用原版帧写出 switch_ready_v1，待写出完成回调（EventLoop）再原子切换/重建
@@ -180,6 +269,10 @@ public final class NetOptFabricClientMod implements ClientModInitializer {
             byte windowLog,
             int maxBatchBytes,
             NetOptCodecConfig.SessionCacheConfig sessionCache,
+            byte largeWindowLog,
+            boolean awaitingParamsV2,
+            int clientMaxSlots,
+            int clientMaxCacheBytes,
             Channel channel,
             Connection connection
     ) {}

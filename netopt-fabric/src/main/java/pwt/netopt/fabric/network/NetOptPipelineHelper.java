@@ -94,6 +94,8 @@ public final class NetOptPipelineHelper {
             return null;
         }
         NetOptBatchZstdEncoder encoder = new NetOptBatchZstdEncoder(config);
+        // 切换发生在 CONFIGURATION 阶段：在进入 PLAY 前启用即时刷出保障控制帧（如 FinishConfiguration）零卡死
+        encoder.setImmediateFlushMode(true);
         Runnable task = () -> {
             if (!channel.isActive()) {
                 encoder.close();

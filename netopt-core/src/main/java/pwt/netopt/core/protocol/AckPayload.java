@@ -48,6 +48,18 @@ public record AckPayload(
         return (acceptedCaps & NetOptConstants.CAP_SESSION_CACHE) != 0;
     }
 
+    public boolean supportsLargeSplit() {
+        return (acceptedCaps & NetOptConstants.CAP_LARGE_SPLIT) != 0;
+    }
+
+    public boolean supportsCdcCache() {
+        return (acceptedCaps & NetOptConstants.CAP_CDC_CACHE) != 0 && supportsLargeSplit() && supportsSessionCache();
+    }
+
+    public boolean supportsExtParams() {
+        return (acceptedCaps & NetOptConstants.CAP_EXT_PARAMS) != 0;
+    }
+
     public boolean hasExplicitCacheLimits() {
         return supportsSessionCache() && (maxSlots > 0 || maxCacheBytes > 0);
     }

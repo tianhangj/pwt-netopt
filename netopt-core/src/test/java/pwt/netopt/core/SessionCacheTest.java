@@ -15,6 +15,7 @@ import pwt.netopt.core.codec.NetOptCodecConfig;
 import pwt.netopt.core.codec.NetOptFrameDecoder;
 import pwt.netopt.core.codec.TrafficObserver;
 import pwt.netopt.core.protocol.AckPayload;
+import pwt.netopt.core.protocol.NegotiateParamsPayload;
 import pwt.netopt.core.protocol.NegotiatePayload;
 import pwt.netopt.core.protocol.NetOptConstants;
 import pwt.netopt.core.protocol.NetOptSignal;
@@ -537,25 +538,64 @@ class SessionCacheTest {
 
     @Test
     void v1BackwardCompatibilityForNegotiationPayloadsAndWireFrames() {
-        // 1. v1 NegotiatePayload（无 CAP_SESSION_CACHE）：线缆长度严格等于旧版前缀
+        // 1. v1 NegotiatePayload（无 CAP_SESSION_CACHE）：线缆长度严格等于旧版 6 字节前缀
         NegotiatePayload v1Neg = NegotiatePayload.create(true, 20, 65536);
         assertEquals(NetOptConstants.CAP_V1_ALL, v1Neg.caps());
         assertFalse(v1Neg.supportsSessionCache());
+        assertFalse(v1Neg.supportsExtParams());
         byte[] v1NegBytes = v1Neg.toBytes();
+        assertEquals(6, v1NegBytes.length, "v1 negotiate_v1 must be 6 bytes");
         NegotiatePayload v1NegDecoded = NegotiatePayload.fromBytes(v1NegBytes);
         assertEquals(v1Neg, v1NegDecoded);
         assertFalse(v1NegDecoded.sessionCache().enabled());
 
-        // 2. v2 NegotiatePayload（含 CAP_SESSION_CACHE）：携带 4 个扩展 VarInt 并完整往返
-        var serverCache = NetOptCodecConfig.SessionCacheConfig.of(2048, 32 * 1024 * 1024, 4096, 512 * 1024);
+        // 2. v2 NegotiatePayload（含 CAP_SESSION_CACHE + CAP_EXT_PARAMS）：
+        //    negotiate_v1 线缆长度仍严格保持 6 字节（避免 678267f 客户端报 found 11 bytes extra），
+        //    详细缓存参数改由版本化通道 pwt_netopt:params_v2（NegotiateParamsPayload）在确认对端支持后下发！
+        var serverCache = NetOptCodecConfig.SessionCacheConfig.of(4096, 32 * 1024 * 1024, 256, 512 * 1024);
         NegotiatePayload v2Neg = NegotiatePayload.create(true, 20, 65536, serverCache);
-        assertEquals(NetOptConstants.CAP_ALL, v2Neg.caps());
+        assertEquals((byte) (NetOptConstants.CAP_V2_ALL | NetOptConstants.CAP_EXT_PARAMS), v2Neg.caps());
         assertTrue(v2Neg.supportsSessionCache());
+        assertTrue(v2Neg.supportsExtParams());
         byte[] v2NegBytes = v2Neg.toBytes();
-        assertTrue(v2NegBytes.length > v1NegBytes.length);
-        NegotiatePayload v2NegDecoded = NegotiatePayload.fromBytes(v2NegBytes);
-        assertEquals(v2Neg, v2NegDecoded);
-        assertEquals(serverCache, v2NegDecoded.sessionCache());
+        assertEquals(6, v2NegBytes.length, "negotiate_v1 with cache enabled must stay 6 bytes for 678267f compatibility");
+
+        // 模拟 678267f 客户端严格按旧版 6 字节解码器读取：剩余可读字节必须为 0
+        ByteBuf legacy678Reader = Unpooled.wrappedBuffer(v2NegBytes);
+        try {
+            assertEquals(NetOptConstants.PROTOCOL_VERSION, VarIntCodec.read(legacy678Reader));
+            byte readCaps = legacy678Reader.readByte();
+            assertEquals(NetOptConstants.CAP_V1_ALL, (byte) (readCaps & NetOptConstants.CAP_V1_ALL));
+            assertEquals((byte) 20, legacy678Reader.readByte());
+            assertEquals(65536, VarIntCodec.read(legacy678Reader));
+            assertEquals(0, legacy678Reader.readableBytes(), "678267f decoder must see 0 extra bytes");
+        } finally {
+            legacy678Reader.release();
+        }
+
+        // 同时验证新版解码器仍兼容读取旧版 cff4468 服务端发出的 17 字节内联格式
+        byte[] legacyCff4468Bytes = v2Neg.toLegacyInlineBytes();
+        assertTrue(legacyCff4468Bytes.length > 6);
+        NegotiatePayload decodedLegacyCff = NegotiatePayload.fromBytes(legacyCff4468Bytes);
+        assertEquals(serverCache, decodedLegacyCff.sessionCache());
+
+        // 验证版本化 params_v2 载荷完整往返
+        NegotiateParamsPayload paramsV2 = new NegotiateParamsPayload(
+                NetOptConstants.PROTOCOL_VERSION,
+                v2Neg.caps(),
+                serverCache,
+                (byte) NetOptConstants.DEFAULT_LARGE_WINDOW_LOG
+        );
+        NegotiateParamsPayload paramsV2Decoded = NegotiateParamsPayload.fromBytes(paramsV2.toBytes());
+        assertEquals(paramsV2, paramsV2Decoded);
+        assertEquals(serverCache, paramsV2Decoded.sessionCache());
+
+        // 验证与旧版 cff4468 客户端（未置位 CAP_EXT_PARAMS）协商时，服务端安全收紧到 DEFAULT 基线以内
+        var legacyCffEffective = serverCache.intersectLegacyV2Client(4096, 64 * 1024 * 1024);
+        assertTrue(legacyCffEffective.enabled());
+        assertEquals(NetOptConstants.DEFAULT_CACHE_MAX_SLOTS, legacyCffEffective.maxSlots());
+        assertEquals(NetOptConstants.DEFAULT_CACHE_MAX_BYTES, legacyCffEffective.maxCacheBytes());
+        assertEquals(NetOptConstants.DEFAULT_CACHE_MIN_ENTRY_BYTES, legacyCffEffective.minEntryBytes());
 
         // 3. v1 AckPayload（仅 2 字节，不含 CAP_SESSION_CACHE）与 v2 AckPayload（含客户端上限 / 缺省上限）
         AckPayload v1Ack = new AckPayload(NetOptConstants.PROTOCOL_VERSION, NetOptConstants.CAP_V1_ALL);
@@ -569,18 +609,19 @@ class SessionCacheTest {
         AckPayload v2AckLimited = new AckPayload(NetOptConstants.PROTOCOL_VERSION, NetOptConstants.CAP_ALL, 1024, 16 * 1024 * 1024);
         AckPayload v2AckLimitedDecoded = AckPayload.fromBytes(v2AckLimited.toBytes());
         assertEquals(v2AckLimited, v2AckLimitedDecoded);
-        var intersected = v2NegDecoded.sessionCache()
+        assertTrue(v2AckLimitedDecoded.supportsExtParams());
+        var intersected = serverCache
                 .intersectClientLimits(v2AckLimitedDecoded.maxSlots(), v2AckLimitedDecoded.maxCacheBytes());
         assertTrue(intersected.enabled());
         assertEquals(1024, intersected.maxSlots());
         assertEquals(16 * 1024 * 1024, intersected.maxCacheBytes());
-        assertEquals(4096, intersected.minEntryBytes());
+        assertEquals(256, intersected.minEntryBytes());
         assertEquals(512 * 1024, intersected.maxEntryBytes());
 
         // v2 AckPayload 缺省客户端上限（0, 0）：取服务端下发值
         AckPayload v2AckDefault = new AckPayload(NetOptConstants.PROTOCOL_VERSION, NetOptConstants.CAP_ALL);
         AckPayload v2AckDefaultDecoded = AckPayload.fromBytes(v2AckDefault.toBytes());
-        var intersectedDefault = v2NegDecoded.sessionCache()
+        var intersectedDefault = serverCache
                 .intersectClientLimits(v2AckDefaultDecoded.maxSlots(), v2AckDefaultDecoded.maxCacheBytes());
         assertEquals(serverCache, intersectedDefault);
 

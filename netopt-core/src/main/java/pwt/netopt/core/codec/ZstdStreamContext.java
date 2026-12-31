@@ -121,6 +121,28 @@ public final class ZstdStreamContext implements AutoCloseable {
         );
     }
 
+    public static ZstdStreamContext forLargeEncoder(NetOptCodecConfig config) {
+        NetOptCodecConfig.LargePacketConfig large = config.largePacket();
+        return new ZstdStreamContext(
+                large.windowLog(),
+                large.compressionLevel(),
+                config.maxDecompressedBytes(),
+                true,
+                false
+        );
+    }
+
+    public static ZstdStreamContext forLargeDecoder(NetOptCodecConfig config) {
+        NetOptCodecConfig.LargePacketConfig large = config.largePacket();
+        return new ZstdStreamContext(
+                large.windowLog(),
+                large.compressionLevel(),
+                config.maxDecompressedBytes(),
+                false,
+                true
+        );
+    }
+
     public int getWindowLog() {
         return windowLog;
     }
